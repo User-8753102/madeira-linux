@@ -39,6 +39,34 @@ final class ObeliskLinuxSession: ObservableObject {
     private var gameKey: String?
     private var logURL: URL?
     private var timer: Timer?
+    private var loadingProgress = LinuxLaunchProgress()
+    private var loadingLog: FileHandle?
+    var loadingDescription: String { loadingProgress.current.label }
+
+    private func markLoading(_ stage: LinuxLaunchProgress.Stage) {
+        guard loadingProgress.mark(stage) else { return }
+        publishLoadingStage()
+    }
+    private func publishLoadingStage() {
+        status = loadingProgress.current.label
+        if LibraryModel.shared.activeEntry?.runsOnWineLinux == true {
+            LibraryModel.shared.sessionMessage = status
+        }
+        loadingProgress.current.key.withCString { core?.setStage($0) }
+        LogStore.shared.log("[obelisk-linux-loading] stage=\(loadingProgress.current.key)")
+        writeResult(exitCode: nil, verified: false)
+    }
+    func confirmFirstFrame() { if shownFrames > 0 { markLoading(.frames) } }
+    private func readLoadingLog() {
+        guard let logURL else { return }
+        if loadingLog == nil { loadingLog = try? FileHandle(forReadingFrom: logURL) }
+        if let data = try? loadingLog?.read(upToCount: 256 * 1024), !data.isEmpty,
+           loadingProgress.consume(data) { publishLoadingStage() }
+        confirmFirstFrame()
+        // The game's raw log can contain credentials. The UI shows only fixed
+        // milestone labels; it never reproduces arbitrary engine/game lines.
+        output = loadingProgress.observed.map(\.label).joined(separator: "\n")
+    }
 
     private typealias Done = @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void
     private struct Core {
@@ -255,6 +283,8 @@ final class ObeliskLinuxSession: ObservableObject {
     }
 
     @MainActor private func finished(_ code: Int32) {
+        if mode == .game { readLoadingLog() }
+        try? loadingLog?.close(); loadingLog = nil
         running = false
         timer?.invalidate(); timer = nil
         refreshOutput()
@@ -292,7 +322,10 @@ final class ObeliskLinuxSession: ObservableObject {
                                     "wsd_windows_created": windowsCreated, "wsd_presentations": presentations,
                                     "wsd_buffers_attached": buffersAttached,
                                     "status": status, "restart_required": requiresRestart,
-                                    "confirmed_frames": shownFrames, "max_frame_ms": recentMaxFrameMs]
+                                    "confirmed_frames": shownFrames, "max_frame_ms": recentMaxFrameMs,
+                                    "loading_stage": loadingProgress.current.key,
+                                    "loading_observed": loadingProgress.observed.map(\.key)]
+        result["state"] = running ? "running" : (exitCode == nil ? "failed" : "finished")
         if let exitCode { result["exit_code"] = Int(exitCode) }
         if let logURL { result["log_file"] = logURL.lastPathComponent }
         if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) {
@@ -306,15 +339,17 @@ final class ObeliskLinuxSession: ObservableObject {
             core.stats(&windows, &presents, &buffers)
             recentMaxFrameMs = Double(core.maxFrame()) / 1e6
             if windows != windowsCreated || presents != presentations || buffers != buffersAttached {
-                if running && presentations == 0 && presents > 0 {
+                if mode != .game && running && presentations == 0 && presents > 0 {
                     status = "Wine Linux is displaying windows. Close Notepad to finish."
                 }
                 windowsCreated = windows; presentations = presents; buffersAttached = buffers
                 writeResult(exitCode: nil, verified: false)
             }
         }
+        if mode == .game { readLoadingLog(); return }
         guard let url = logURL, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
-        output = String(decoding: data.suffix(64 * 1024), as: UTF8.self)
+        output = String(decoding: data.suffix(64 * 1024), as: UTF8.self).components(separatedBy: .newlines)
+            .filter { !$0.uppercased().contains("AUTH_" + "PASSWORD") }.joined(separator: "\n")
     }
 
     func desktopLayer() -> CAMetalLayer? {
@@ -636,6 +671,8 @@ extension ObeliskLinuxSession {
         core = loaded
         mode = .game
         gameTitle = game.title
+        loadingProgress = LinuxLaunchProgress()
+        try? loadingLog?.close(); loadingLog = nil
         gameKey = game.key
         desktopSize = CGSize(width: game.width, height: game.height)
         running = true
@@ -647,6 +684,7 @@ extension ObeliskLinuxSession {
             guard loaded.hostMode() == 0 else { throw Failure.message("The Linux input server was already initialized. Restart Madeira.") }
             installSessionInput(loaded)
             LibraryModel.shared.begin(entry)
+            markLoading(.preparing)
             GamepadInput.shared.beginPadSession()
             GamepadInput.shared.reserveSessionSlot(touchControls: TouchControlsModel.shared.offersControllerInput)
             socketDirectory = try Self.prepareSocketDirectory()
@@ -674,9 +712,11 @@ extension ObeliskLinuxSession {
                 let fm = FileManager.default
                 let home = Self.gameHome(game.key)
                 try Self.applyLinks(in: Self.runtimeRoot, state: Self.runtimeState)
+                DispatchQueue.main.async { self.markLoading(.runtime) }
                 try Self.applyLinks(in: home.appendingPathComponent("prefix"), state: Self.prefixState(game.key))
                 try Self.installNeptuneFrontends(into: home.appendingPathComponent("prefix"))
                 let wine = try Self.prepareWine()
+                DispatchQueue.main.async { self.markLoading(.prefix) }
                 let script = home.appendingPathComponent(".obelisk-launch")
                 try? fm.removeItem(at: script)
                 try Self.launchScript.write(to: script, atomically: true, encoding: .utf8)
@@ -688,7 +728,7 @@ extension ObeliskLinuxSession {
                 let log = logs.appendingPathComponent("obelisk-linux-game-\(UUID().uuidString).log")
                 DispatchQueue.main.async {
                     self.logURL = log
-                    self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                    self.timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
                         loaded.setThermal(Int32(ProcessInfo.processInfo.thermalState.rawValue))
                         self.refreshOutput()
                     }
@@ -713,6 +753,7 @@ extension ObeliskLinuxSession {
                 if let error = loaded.arena(pool.rx, pool.size, &details, details.count) {
                     throw Failure.message(String(cString: error) + ": " + String(cString: details))
                 }
+                DispatchQueue.main.async { self.markLoading(.arena) }
                 StikJITHelper.detachDebugger()
                 guard loaded.probe(pool.rx, pool.rw) == 42 else { throw Failure.message("The Linux JIT probe did not return 42.") }
                 // 16 Nov: 192 MiB per code buffer; 384 MiB no longer fitted in a fragmented arena.
@@ -720,7 +761,6 @@ extension ObeliskLinuxSession {
                 loaded.setExitCleanup { ObeliskLinuxSession.removeGameArguments() }
                 "launch".withCString { loaded.setStage($0) }
                 LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB starting")
-                DispatchQueue.main.async { self.status = "\(game.title) is starting under Wine Linux…" }
                 let argv = ["/bin/sh", "/home/user/.obelisk-launch", "/opt/game/" + game.program]
                 let strings = argv.map { strdup($0)! }
                 defer { strings.forEach { free($0) } }

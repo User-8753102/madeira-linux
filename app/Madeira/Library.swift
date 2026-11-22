@@ -1986,7 +1986,11 @@ final class LibraryModel: ObservableObject {
     private func poll() {
         if activeEntry?.runsOnWineLinux == true {
             let linux = ObeliskLinuxSession.shared
-            if launching && linux.shownFrames > 0 { showGameView(reason: "linux-confirmed-present") }
+            if launching && linux.shownFrames > 0 {
+                linux.confirmFirstFrame()
+                showGameView(reason: "linux-confirmed-present")
+                sessionMessage = ""
+            }
             else if launching && Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
             return
         }
@@ -5219,6 +5223,7 @@ struct LibraryHUD: View {
     }
     /// What the start is doing before the Dock reports (or for a game without Dock).
     private var launchIdleStatus: String {
+        if model.activeEntry?.runsOnWineLinux == true { return ObeliskLinuxSession.shared.loadingDescription }
         if let entry = model.preparing { return model.startingJIT == entry.id ? L("Enabling JIT…") : L("Getting ready…") }
         return model.launchSlow ? L("Still starting…") : L("Starting your game…")
     }
