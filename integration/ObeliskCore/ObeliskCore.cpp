@@ -7,7 +7,7 @@
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 
-uint32_t md_obelisk_abi_version(void) { return 3; }
+uint32_t md_obelisk_abi_version(void) { return 4; }
 
 const char *md_obelisk_arena_open(void *rx, size_t size, char *details, size_t capacity) {
     if (!rx || !size || !details || !capacity) return "Invalid JIT arena arguments";
@@ -51,3 +51,9 @@ void md_obelisk_set_code_cache_max(size_t bytes) { obh_set_code_cache_max(bytes)
 void md_obelisk_set_exit_cleanup(void (*fn)(void)) { obh_set_exit_cleanup(fn); }
 void md_obelisk_set_stage(const char *name) { if (name) obh_set_stage(name); }
 void md_obelisk_set_thermal(int state) { obh_set_thermal(state); }
+
+int md_obelisk_input_use_host_state(void) { return obh_input_use_host_state(); }
+void md_obelisk_input_set_host_state(int slot, int connected, uint16_t buttons, uint8_t lt, uint8_t rt,
+                                     int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
+    obh_input_set_host_state(slot, connected, buttons, lt, rt, lx, ly, rx, ry);
+}

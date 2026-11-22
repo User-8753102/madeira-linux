@@ -397,7 +397,7 @@ struct FPSOverlay: View {
                 fputs("[hud] tap fps-cap -> \(pillLabel(for: vsyncMode))\n", stderr)
                 ThermalPacing.shared.userChose()
                 madeira_set_vsync_locked(vsyncMode)
-                ProMotionIntent.apply(mode: vsyncMode)
+                if !ObeliskLinuxSession.shared.isGameSession { ProMotionIntent.apply(mode: vsyncMode) }
             }
     }
 
@@ -516,16 +516,16 @@ struct FPSOverlay: View {
     private func startTimers() {
         stopTimers()
         let now = CFAbsoluteTimeGetCurrent()
-        let c = madeira_shown_frame_count()
+        let c = ObeliskLinuxSession.sessionShownFrames()
         samples = [(now, c)]
         presentCount = c
         vsyncMode = madeira_get_vsync_locked()
-        ProMotionIntent.apply(mode: vsyncMode)
+        if !ObeliskLinuxSession.shared.isGameSession { ProMotionIntent.apply(mode: vsyncMode) }
 
         // 100ms sampling — keeps the buffer fresh
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
             let t = CFAbsoluteTimeGetCurrent()
-            let cur = madeira_shown_frame_count()
+            let cur = ObeliskLinuxSession.sessionShownFrames()
             samples.append((t, cur))
             if samples.count > bufferCapacity { samples.removeFirst() }
             presentCount = cur

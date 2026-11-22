@@ -798,12 +798,14 @@ check('SurfacePointerEvent.map(' in glue and 'hardwareRelative: relative' in glu
       'surface delivery uses the tested packet policy')
 check('HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data)' in cv,
       'MetalBackedView routes surface packets through the hardware policy')
+session_route = (root / 'app/Madeira/SessionInput.swift').read_text()
 for phase, method in [('down', 'Down'), ('move', 'Move'), ('up', 'Up')]:
-    calls = re.findall(r'\bwinios_post_touch_' + phase + r'\([^;\n]*', cv)
+    calls = re.findall(r'\bSessionInput\.touch' + method + r'\([^;\n]*', cv)
     check(len(calls) == 1, f'legacy touch {phase} exists only in its normal-route wrapper')
     wrapper = cv.split(f'private func postSurfaceTouch{method}', 1)[1].split('\n    }', 1)[0]
     check('HardwareInput.shared.hardwareOwnsRelativeMotion' in wrapper
-          and 'postSurfacePointer(' in wrapper and f'winios_post_touch_{phase}(' in wrapper,
+          and 'postSurfacePointer(' in wrapper and f'SessionInput.touch{method}(' in wrapper
+          and f'else {{ winios_post_touch_{phase}(x, y) }}' in session_route,
           f'touch {phase} preserves the legacy route and maps hardware mouse-look')
 check('postSurfacePointer(ix, iy, F_MOVE)' in cv,
       'surface relative motion cannot double-count a raw mouse delta')

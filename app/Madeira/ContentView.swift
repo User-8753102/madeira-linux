@@ -192,6 +192,7 @@ final class MetalBackedView: UIView {
     /// from MADEIRA_SCREEN_W/H once; a mode change re-lays-out through
     /// `observeModeChanges`. It is 1024x768 unless a session chose otherwise.
     func guestSize() -> CGSize {
+        if ObeliskLinuxSession.shared.isGameSession { return ObeliskLinuxSession.shared.desktopSize }
         Self.observeModeChanges()
         var w: Int32 = 0, h: Int32 = 0
         winios_screen_size(&w, &h)
@@ -202,6 +203,7 @@ final class MetalBackedView: UIView {
     /// Windows screen coordinates represented by the fullscreen game layer.
     /// A windowed game's client can be smaller than its rendered backbuffer.
     func pointerRect() -> CGRect {
+        if ObeliskLinuxSession.shared.isGameSession { return CGRect(origin: .zero, size: guestSize()) }
         var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, h: Int32 = 0
         if winios_game_client_rect(&x, &y, &w, &h) != 0 {
             return CGRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h))
@@ -221,6 +223,7 @@ final class MetalBackedView: UIView {
     /// presented into it (before that it is the 800x600 seed or the last
     /// session's size, and Aspect would letterbox against the wrong shape).
     private func drawableAspect() -> CGSize {
+        if ObeliskLinuxSession.shared.isGameSession { return ObeliskLinuxSession.shared.desktopSize }
         guard madeira_frame_count() != Self.presentCountAtLaunch else { return .zero }
         let d = MetalHostView.shared.metalLayer.drawableSize
         return (d.width > 0 && d.height > 0) ? d : .zero
@@ -249,7 +252,17 @@ final class MetalBackedView: UIView {
     private func applyDisplayMode(reason: String) {
         guard let w = window else { return }
         let r = gameRect()
-        if !ExternalDisplay.active { MetalHostView.shared.frame = convert(r, to: w) }
+        let host = MetalHostView.shared
+        if !ExternalDisplay.active { host.frame = convert(r, to: w) }
+        if ObeliskLinuxSession.shared.isGameSession, let desktop = ObeliskLinuxSession.shared.desktopLayer() {
+            // The process-lifetime raw window host owns the presenting WSD layer.
+            // SwiftUI placeholders may disappear without detaching a new owner's layer.
+            if desktop.superlayer !== host.layer { host.layer.addSublayer(desktop) }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            desktop.frame = host.bounds
+            desktop.contentsScale = w.screen.scale
+            CATransaction.commit()
+        }
         // The desktop compositor lays the guest display out in the same rect,
         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
@@ -315,7 +328,7 @@ final class MetalBackedView: UIView {
         // the games' Metal layer — never over the whole phone screen.
         let full = convert(bounds, to: w)
         winios_set_compositor_frame(full.minX, full.minY, full.width, full.height)
-        if !Self.layerRegistered {
+        if !Self.layerRegistered && !ObeliskLinuxSession.shared.isGameSession {
             Self.layerRegistered = true
             madeira_display_set_layer(host.metalLayer)
             // DXMT writes drawableSize off the main thread; Aspect and Fill
@@ -751,7 +764,7 @@ final class MetalBackedView: UIView {
 
     private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
         guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else { return }
-        winios_pointer(event.x, event.y, event.flags, event.data)
+        SessionInput.pointer(event.x, event.y, event.flags, event.data)
     }
 
     /// direct-relative-touch: a direct (non-Dock) session with "Relative" pointer mode on
@@ -791,7 +804,7 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_LDOWN | F_ABS)
         } else {
-            winios_post_touch_down(x, y)
+            SessionInput.touchDown(x, y)
         }
     }
 
@@ -799,7 +812,7 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_ABS)
         } else {
-            winios_post_touch_move(x, y)
+            SessionInput.touchMove(x, y)
         }
     }
 
@@ -807,7 +820,7 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_LUP | F_ABS)
         } else {
-            winios_post_touch_up(x, y)
+            SessionInput.touchUp(x, y)
         }
     }
     private func avgPoint(_ touches: [UITouch]) -> CGPoint {
@@ -1071,12 +1084,12 @@ struct HoldKeyView: View {
                     .onChanged { _ in
                         if !isDown {
                             isDown = true
-                            winios_post_key(vk, 1)
+                            SessionInput.key(vk, 1)
                         }
                     }
                     .onEnded { _ in
                         isDown = false
-                        winios_post_key(vk, 0)
+                        SessionInput.key(vk, 0)
                     }
             )
     }
@@ -1311,8 +1324,8 @@ struct JoystickKeyView: View {
     private func apply(_ next: Int) {
         guard next != dir else { return }
         let old = Set(keys(for: dir)), new = Set(keys(for: next))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         dir = next
         JoystickPadState.shared.dir = next
     }
@@ -1401,18 +1414,18 @@ extension MetalBackedView: UIKeyInput {
         HardwareInput.shared.cancelPaste()
         for ch in text {
             guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }
-            if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
-            winios_post_key(vk, 1)
-            winios_post_key(vk, 0)
-            if shift { winios_post_key(0x10, 0) }    // VK_SHIFT up
+            if shift { SessionInput.key(0x10, 1) }   // VK_SHIFT down
+            SessionInput.key(vk, 1)
+            SessionInput.key(vk, 0)
+            if shift { SessionInput.key(0x10, 0) }    // VK_SHIFT up
         }
     }
 
     func deleteBackward() {
         if HardwareInput.shared.handlesTyping { return }
         HardwareInput.shared.cancelPaste()
-        winios_post_key(0x08, 1)   // VK_BACK down
-        winios_post_key(0x08, 0)
+        SessionInput.key(0x08, 1)   // VK_BACK down
+        SessionInput.key(0x08, 0)
     }
 
     // Traits: keep iOS from rewriting path characters.
@@ -1571,8 +1584,7 @@ struct ContentView: View {
             }
             .navigationTitle("Madeira")
             .navigationBarTitleDisplayMode(.inline)
-            .fullScreenCover(isPresented: Binding(get: { obeliskLinux.showDesktop && obeliskLinux.mode == .game },
-                                                  set: { obeliskLinux.showDesktop = $0 })) { ObeliskLinuxDesktopView() }
+
             .toolbarBackground(.regularMaterial, for: .navigationBar)
             // The library keeps a material bar only before iOS 26. From iOS 26 the
             // system draws its soft scroll edge effect instead: content scrolls
@@ -2973,11 +2985,8 @@ struct ContentView: View {
             } catch {
                 library.error = "Epic sign-in arguments failed: \(error.localizedDescription)"; return
             }
-            ObeliskLinuxSession.shared.startGame(game)
+            ObeliskLinuxSession.shared.startGame(game, entry: entry)
             game.arguments = []
-            // Madeira's starting screen (LibraryModel.prepare) waits for a Wine iOS session that
-            // never begins here: the Wine Linux surface takes over at once.
-            library.preparing = nil
             if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
         }
     }
@@ -5527,8 +5536,8 @@ struct TouchControlButton: View {
     private func applyStick(_ next: Int, _ q: [Int32]) {
         guard next != stickDir else { return }
         let old = Set(stickKeys(stickDir, q)), new = Set(stickKeys(next, q))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         if stickDir == -1, next != -1, TouchControlsModel.shared.hapticsEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }

@@ -26,6 +26,14 @@ final class ObeliskLinuxSession: ObservableObject {
     @Published private(set) var desktopSize = CGSize(width: 1280, height: 720)
     /// The library title of the running game (mode .game).
     @Published private(set) var gameTitle = ""
+    var isGameSession: Bool { mode == .game && requiresRestart }
+    var shownFrames: UInt64 { core?.shownFrames() ?? 0 }
+    static func sessionShownFrames() -> UInt64 {
+        shared.isGameSession ? shared.shownFrames : madeira_shown_frame_count()
+    }
+    private var linuxPointer = CGPoint.zero
+    private var linuxKeys = Set<Int32>()
+    private(set) var recentMaxFrameMs = 0.0
     private var core: Core?
     /// The running game's prefix key (mode .game).
     private var gameKey: String?
@@ -54,6 +62,11 @@ final class ObeliskLinuxSession: ObservableObject {
         typealias Cleanup = @convention(c) (@convention(c) () -> Void) -> Void
         typealias StageSetter = @convention(c) (UnsafePointer<CChar>?) -> Void
         typealias IntSetter = @convention(c) (Int32) -> Void
+        typealias HostMode = @convention(c) () -> Int32
+        typealias HostState = @convention(c) (Int32, Int32, UInt16, UInt8, UInt8, Int16, Int16, Int16, Int16) -> Void
+        typealias Count = @convention(c) () -> UInt64
+        typealias Frames = @convention(c) (UnsafeMutablePointer<Double>?, UInt32, UInt32, UnsafeMutablePointer<Double>?) -> UInt32
+        typealias Pointer = @convention(c) (Double, Double, UInt32, UInt32) -> Void
         let handle: UnsafeMutableRawPointer
         let arena: Arena
         let run: Run
@@ -75,6 +88,12 @@ final class ObeliskLinuxSession: ObservableObject {
         let setExitCleanup: Cleanup
         let setStage: StageSetter
         let setThermal: IntSetter
+        let hostMode: HostMode
+        let hostState: HostState
+        let shownFrames: Count
+        let maxFrame: Count
+        let frameTimes: Frames
+        let pointer: Pointer
 
         init() throws {
             guard let path = Bundle.main.privateFrameworksURL?.appendingPathComponent("ObeliskCore.framework/ObeliskCore").path,
@@ -88,7 +107,7 @@ final class ObeliskLinuxSession: ObservableObject {
             // Retain the image for the lifetime of the app, including after exit.
             self.handle = handle
             let version = try symbol("md_obelisk_abi_version", Version.self)
-            guard version() == 3 else { throw Failure.message("Unsupported Obelisk core ABI (\(version()), expected 3).") }
+            guard version() == 4 else { throw Failure.message("Unsupported Obelisk core ABI (\(version()), expected 4).") }
             arena = try symbol("md_obelisk_arena_open", Arena.self)
             run = try symbol("md_obelisk_run", Run.self)
             probe = try symbol("md_obelisk_jit_probe", Probe.self)
@@ -108,6 +127,12 @@ final class ObeliskLinuxSession: ObservableObject {
             setExitCleanup = try symbol("md_obelisk_set_exit_cleanup", Cleanup.self)
             setStage = try symbol("md_obelisk_set_stage", StageSetter.self)
             setThermal = try symbol("md_obelisk_set_thermal", IntSetter.self)
+            hostMode = try symbol("md_obelisk_input_use_host_state", HostMode.self)
+            hostState = try symbol("md_obelisk_input_set_host_state", HostState.self)
+            shownFrames = try symbol("md_obelisk_display_shown_frames", Count.self)
+            maxFrame = try symbol("md_obelisk_display_take_max_frame_ns", Count.self)
+            frameTimes = try symbol("md_obelisk_display_copy_frame_times", Frames.self)
+            pointer = try symbol("md_obelisk_display_pointer", Pointer.self)
         }
     }
 
@@ -229,7 +254,7 @@ final class ObeliskLinuxSession: ObservableObject {
         }
     }
 
-    private func finished(_ code: Int32) {
+    @MainActor private func finished(_ code: Int32) {
         running = false
         timer?.invalidate(); timer = nil
         refreshOutput()
@@ -266,7 +291,8 @@ final class ObeliskLinuxSession: ObservableObject {
         var result: [String: Any] = ["backend": "wine-linux", "mode": mode.rawValue, "verified": verified,
                                     "wsd_windows_created": windowsCreated, "wsd_presentations": presentations,
                                     "wsd_buffers_attached": buffersAttached,
-                                    "status": status, "restart_required": requiresRestart]
+                                    "status": status, "restart_required": requiresRestart,
+                                    "confirmed_frames": shownFrames, "max_frame_ms": recentMaxFrameMs]
         if let exitCode { result["exit_code"] = Int(exitCode) }
         if let logURL { result["log_file"] = logURL.lastPathComponent }
         if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) {
@@ -278,6 +304,7 @@ final class ObeliskLinuxSession: ObservableObject {
         if mode != .diagnostic, let core {
             var windows: UInt32 = 0, presents: UInt32 = 0, buffers: UInt32 = 0
             core.stats(&windows, &presents, &buffers)
+            recentMaxFrameMs = Double(core.maxFrame()) / 1e6
             if windows != windowsCreated || presents != presentations || buffers != buffersAttached {
                 if running && presentations == 0 && presents > 0 {
                     status = "Wine Linux is displaying windows. Close Notepad to finish."
@@ -303,6 +330,63 @@ final class ObeliskLinuxSession: ObservableObject {
     }
     func key(code: UInt32, down: Bool, modifiers: UInt32) { core?.key(code, down ? 1 : 0, modifiers) }
     func releaseKeys() { core?.release() }
+
+    func frameTimes(windowMs: UInt32, capacity: Int) -> (intervals: [Double], sinceLast: Double) {
+        guard let core else { return ([], 0) }
+        var values = [Double](repeating: 0, count: max(1, min(capacity, 2048)))
+        var since = 0.0
+        let count = values.withUnsafeMutableBufferPointer { core.frameTimes($0.baseAddress, UInt32($0.count), windowMs, &since) }
+        return (Array(values.prefix(Int(count))), since)
+    }
+
+    @MainActor private func installSessionInput(_ loaded: Core) {
+        linuxPointer = CGPoint(x: desktopSize.width / 2, y: desktopSize.height / 2)
+        SessionInput.install(key: { vk, down in DispatchQueue.main.async { self.routeKey(vk, down: down != 0) } },
+            pointer: { x, y, flags, data in DispatchQueue.main.async { self.routePointer(x, y, flags, data) } },
+            text: { scalar, vk, shift in DispatchQueue.main.async {
+                guard let scalar = UnicodeScalar(scalar) else { return }
+                self.typeText(code: Self.macKey(vk) ?? 0xff, shift: shift != 0, text: String(scalar))
+            } }, cancel: { DispatchQueue.main.async { self.releaseKeys() } })
+        GamepadInput.shared.setLinuxOutput { slot, state in
+            loaded.hostState(slot, Int32(state?.connected ?? 0), state?.buttons ?? 0,
+                             state?.left_trigger ?? 0, state?.right_trigger ?? 0,
+                             state?.lx ?? 0, state?.ly ?? 0, state?.rx ?? 0, state?.ry ?? 0)
+        }
+    }
+    @MainActor private func endSessionInput() {
+        releaseKeys(); linuxKeys.removeAll()
+        SessionInput.install(key: nil, pointer: nil, text: nil, cancel: nil)
+        GamepadInput.shared.setLinuxOutput(nil)
+    }
+    private func routeKey(_ vk: Int32, down: Bool) {
+        guard let code = Self.macKey(vk) else { return }
+        if down { linuxKeys.insert(vk) } else { linuxKeys.remove(vk) }
+        var modifiers: UInt32 = 0
+        if !linuxKeys.isDisjoint(with: [0x10,0xa0,0xa1]) { modifiers |= 2 }
+        if !linuxKeys.isDisjoint(with: [0x11,0xa2,0xa3]) { modifiers |= 4 }
+        if !linuxKeys.isDisjoint(with: [0x12,0xa4,0xa5]) { modifiers |= 8 }
+        if !linuxKeys.isDisjoint(with: [0x5b,0x5c]) { modifiers |= 16 }
+        key(code: code, down: down, modifiers: modifiers)
+    }
+    private static func macKey(_ vk: Int32) -> UInt32? {
+        if (0x30...0x5a).contains(vk), let scalar = UnicodeScalar(UInt32(vk)),
+           let value = ObeliskKeyMap.key(for: Character(String(scalar))) { return value.code }
+        if (0x70...0x7b).contains(vk) { return ObeliskKeyMap.key(forHIDUsage: Int(vk - 0x70 + 0x3a)) }
+        let codes: [Int32: UInt32] = [8:0x33,9:0x30,13:0x24,27:0x35,32:0x31,
+            0x10:0x38,0xa0:0x38,0xa1:0x3c,0x11:0x3b,0xa2:0x3b,0xa3:0x3e,
+            0x12:0x3a,0xa4:0x3a,0xa5:0x3d,0x5b:0x37,0x5c:0x36,
+            0x25:0x7b,0x26:0x7e,0x27:0x7c,0x28:0x7d,0x2e:0x75,0x24:0x73,0x23:0x77,
+            0x21:0x74,0x22:0x79,0xba:0x29,0xbb:0x18,0xbc:0x2b,0xbd:0x1b,
+            0xbe:0x2f,0xbf:0x2c,0xc0:0x32,0xdb:0x21,0xdc:0x2a,0xdd:0x1e,0xde:0x27]
+        return codes[vk]
+    }
+    private func routePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, _ data: UInt32) {
+        if flags & 0x8000 != 0 { linuxPointer = CGPoint(x: Int(x), y: Int(y)) }
+        else if flags & 1 != 0 { linuxPointer.x += CGFloat(x); linuxPointer.y += CGFloat(y) }
+        linuxPointer.x = min(max(linuxPointer.x, 0), desktopSize.width - 1)
+        linuxPointer.y = min(max(linuxPointer.y, 0), desktopSize.height - 1)
+        core?.pointer(Double(linuxPointer.x), Double(linuxPointer.y), flags, data)
+    }
 
     private static func prepareSocketDirectory() throws -> String {
         var path = NSTemporaryDirectory()
@@ -534,7 +618,7 @@ extension ObeliskLinuxSession {
 
     /// Starts a library game under Wine Linux. Called by ContentView with JIT enabled and before any
     /// Wine iOS session or pool in this app run; the app must restart before another session.
-    func startGame(_ game: ObeliskLinuxGame) {
+    @MainActor func startGame(_ game: ObeliskLinuxGame, entry: LibraryEntry) {
         guard !running, !requiresRestart else { return }
         guard LibraryModel.shared.current == nil, LibraryModel.sessionsThisRun == 0,
               !StikJITHelper.poolTaken, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
@@ -560,6 +644,11 @@ extension ObeliskLinuxSession {
         status = "Preparing \(game.title) under Wine Linux…"
         let socketDirectory: String
         do {
+            guard loaded.hostMode() == 0 else { throw Failure.message("The Linux input server was already initialized. Restart Madeira.") }
+            installSessionInput(loaded)
+            LibraryModel.shared.begin(entry)
+            GamepadInput.shared.beginPadSession()
+            GamepadInput.shared.reserveSessionSlot(touchControls: TouchControlsModel.shared.offersControllerInput)
             socketDirectory = try Self.prepareSocketDirectory()
             var rc = socketDirectory.withCString { loaded.displayStart($0, Int32(game.width), Int32(game.height)) }
             guard rc == 0 else { throw Failure.message("The Linux window server failed to start (\(rc)).") }
@@ -571,11 +660,13 @@ extension ObeliskLinuxSession {
         } catch {
             running = false
             status = error.localizedDescription + " Restart Madeira."
+            endSessionInput()
+            LibraryModel.shared.launchFailed(status)
             writeResult(exitCode: nil, verified: false)
             return
         }
         UIApplication.shared.isIdleTimerDisabled = true
-        showDesktop = true
+        showDesktop = false
         var arguments = game.arguments
         DispatchQueue.global(qos: .userInitiated).async {
             defer { for i in arguments.indices { arguments[i] = "" } }
@@ -653,6 +744,8 @@ extension ObeliskLinuxSession {
                     UIApplication.shared.isIdleTimerDisabled = false
                     self.timer?.invalidate(); self.timer = nil
                     self.status = error.localizedDescription + " Restart Madeira before another session."
+                    self.endSessionInput()
+                    LibraryModel.shared.launchFailed(self.status)
                     self.writeResult(exitCode: nil, verified: false)
                 }
             }
@@ -680,7 +773,9 @@ extension ObeliskLinuxSession {
         for name in names { unlink(gameHome(name).appendingPathComponent(".obelisk-args").path) }
     }
 
-    fileprivate func gameFinished() {
+    @MainActor fileprivate func gameFinished() {
+        endSessionInput()
+        LibraryModel.shared.finishLinuxSession()
         UIApplication.shared.isIdleTimerDisabled = false
         Self.removeGameArguments()
     }

@@ -215,7 +215,7 @@ private final class ObeliskDesktopUIView: UIView, UIKeyInput {
 
 // Key mapping adapted from ObeliskHello/Madeira HardwareInput.swift (GPL-3.0-or-later),
 // originally adapted from Madeira revision 8b52c181. WSD expects Mac kVK codes.
-private enum ObeliskKeyMap {
+enum ObeliskKeyMap {
     private static let letters: [UInt32] = [
         0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E,
         0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06,

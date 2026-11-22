@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A100F004 /* SessionInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F004 /* SessionInput.swift */; };
 		A100F003 /* ObeliskLinuxDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F003 /* ObeliskLinuxDisplay.swift */; };
 		A100F001 /* ObeliskLinux.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F001 /* ObeliskLinux.swift */; };
 		A1000E07 /* EpicCloudSaves.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000E07 /* EpicCloudSaves.swift */; };
@@ -319,6 +320,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A200F004 /* SessionInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionInput.swift; sourceTree = "<group>"; };
 		A200F003 /* ObeliskLinuxDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObeliskLinuxDisplay.swift; sourceTree = "<group>"; };
 		A200F001 /* ObeliskLinux.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObeliskLinux.swift; sourceTree = "<group>"; };
 		A2000E07 /* EpicCloudSaves.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SwiftEpic/EpicCloudSaves.swift"; sourceTree = "<group>"; };
@@ -740,6 +742,7 @@
 				A2000714 /* CabinetReader.h */,
 				A20007A1 /* SettingsPages.swift */,
 				A200F001 /* ObeliskLinux.swift */,
+				A200F004 /* SessionInput.swift */,
 				A200F003 /* ObeliskLinuxDisplay.swift */,
 				A2000602 /* SteamDownloadBackground.swift */,
 				A2F00C0A /* DesktopKeys.swift */,
@@ -1261,6 +1264,7 @@
 				A1000713 /* CabinetReader.c in Sources */,
 				A10007A1 /* SettingsPages.swift in Sources */,
 				A100F001 /* ObeliskLinux.swift in Sources */,
+				A100F004 /* SessionInput.swift in Sources */,
 				A100F003 /* ObeliskLinuxDisplay.swift in Sources */,
 				A1000602 /* SteamDownloadBackground.swift in Sources */,
 				A1F00C0A /* DesktopKeys.swift in Sources */,

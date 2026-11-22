@@ -40,3 +40,11 @@ void md_obelisk_display_stats(uint32_t *windows, uint32_t *presents, uint32_t *b
 }
 
 uint64_t md_obelisk_display_take_max_frame_ns(void) { return wsd_ios_take_max_frame_ns(); }
+
+uint64_t md_obelisk_display_shown_frames(void) { return wsd_ios_shown_frame_count(); }
+unsigned md_obelisk_display_copy_frame_times(double *ms, unsigned capacity, unsigned window_ms, double *since_ms) {
+    return wsd_ios_copy_frame_times(ms, capacity, window_ms, since_ms);
+}
+void md_obelisk_display_pointer(double x, double y, uint32_t flags, uint32_t data) {
+    if (pthread_main_np() && isfinite(x) && isfinite(y)) wsd_ios_pointer(x, y, flags, data);
+}

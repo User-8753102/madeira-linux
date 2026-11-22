@@ -20,6 +20,7 @@ set(OBELISK_FEXDARWIN_LIB "${OBELISK_BUILD_DIR}/fexdarwin-ios/libfexdarwin_ios.a
 set(OBELISK_LKD_LIB "${OBELISK_BUILD_DIR}/lkd-ios/lib/liblkd.a" CACHE FILEPATH "LKD iOS archive")
 # Rendering (ABI 3): Neptune vtest server and its Mesa/virgl archives (ios/ObeliskHello/render).
 # Empty = a build without rendering; md_obelisk_render_start then returns -ENOTSUP.
+set(OBELISK_INPUT_DIR "${OBELISK_IOS_DIR}/ObeliskHello/App" CACHE PATH "Obelisk input server sources")
 set(OBELISK_RENDER_DIR "" CACHE PATH "obh-rendu-build directory (neptune-ios, prefix-ios)")
 foreach(lib OBELISK_FEXDARWIN_LIB OBELISK_LKD_LIB)
   if(NOT EXISTS "${${lib}}")
@@ -33,7 +34,7 @@ add_library(ObeliskCore SHARED
   "${OBELISK_DISPLAY_DIR}/WsdServer.m"
   "${OBELISK_IOS_DIR}/ObeliskHello/App/Engine.cpp"
   "${OBELISK_IOS_DIR}/ObeliskHello/App/NeptuneServer.c"
-  "${OBELISK_IOS_DIR}/ObeliskHello/App/GamepadInput.m"
+  "${OBELISK_INPUT_DIR}/GamepadInput.m"
   "${OBELISK_IOS_DIR}/ObeliskHello/App/MetalCounters.m"
   "${OBELISK_IOS_DIR}/FexHello/App/CodeArena.c")
 set_target_properties(ObeliskCore PROPERTIES
@@ -45,7 +46,7 @@ set_target_properties(ObeliskCore PROPERTIES
   C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN TRUE)
 target_include_directories(ObeliskCore PRIVATE
-  "${OBELISK_DISPLAY_DIR}" "${OBELISK_WSD_PROTOCOL_DIR}" "${OBELISK_VOILE_DIR}/input"
+  "${OBELISK_INPUT_DIR}" "${OBELISK_DISPLAY_DIR}" "${OBELISK_WSD_PROTOCOL_DIR}" "${OBELISK_VOILE_DIR}/input"
   "${OBELISK_IOS_DIR}/ObeliskHello/App"
   "${OBELISK_IOS_DIR}/FexHello/App"
   "${FEX_SRC}/FEXCore/include" "${FEX_BUILD}/include"

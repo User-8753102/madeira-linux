@@ -1,3 +1,33 @@
+# Session Madeira / Wine Linux — ABI 4 (22 novembre 2026)
+
+La route de jeu utilise désormais `LibraryModel.begin` et l'écran de session
+Madeira, avec sa couche WSD dans l'hôte UIKit de `MadeiraMetalView`.
+`SessionInput` garde les fonctions Wine iOS comme fallback ; en Linux il route
+clavier/souris vers WSD. Le collecteur Madeira fusionne physique+tactile et
+transmet ses snapshots XInput au serveur Obelisk, configuré en mode hôte avant
+son démarrage. Pas de second collecteur GameController en Linux.
+
+Les sources de l'adaptateur d'entrée et des compteurs confirmés sont sur
+`codex/madeira-session-loading-swap` dans obelisk-ios (ADR-0037). Construire le
+framework en indiquant ce checkout dans `OBELISK_INPUT_DIR` et
+`OBELISK_DISPLAY_DIR`, chacun vers `ios/ObeliskHello/App`. Les autres archives
+restent celles du build `core-ios-1116`. L'ABI doit être 4, avec les exports
+exactement égaux à `exports.txt`.
+
+Le HUD utilise les drawables dont `presentedTime > 0`, une fois par drawable.
+Les compteurs de buffers WSD ne sont pas des FPS. Frame time utilise l'historique
+confirmé, le temps depuis la dernière image et le maximum depuis la dernière
+lecture de `take_max_frame_ns`. GPU et swap/donneur Wine iOS ne sont pas affichés
+comme métriques Linux. La cadence live Linux et les retours haptiques restent
+hors périmètre de cette version.
+
+Validé : build iOS et signature ; tests hôte des mappings/clavier/souris/tactile ;
+test du serveur par socket (15 boutons, bornes axes/gâchettes, neutre/retrait).
+À tester sur iPhone : commandes dans RL, menus/éditeur/rotation/HUD, sortie puis
+Wine iOS après redémarrage. Aucune validation iOS déduite des tests hôte.
+
+---
+
 # Obelisk core packaging experiment
 
 **22 Nov 2026, ABI 3 (ADR-0036 in obelisk-ios):** the framework also carries the game route:
