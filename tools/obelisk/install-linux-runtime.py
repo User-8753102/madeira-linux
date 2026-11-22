@@ -163,6 +163,11 @@ def main():
     if opts.only in (None, "root"):
         with tempfile.TemporaryDirectory(prefix="obelisk-root-", dir=opts.root.parent) as tmp:
             ok &= copy(target, "root", staged(opts.root, tmp, ()), f"{BASE}/runtime/root", f"{BASE}/runtime/root.etat")
+        windows = opts.root.parent / "windows"
+        if ok and windows.is_dir():
+            # Neptune's guest frontends matching this runtime; Madeira puts them in each prefix at launch.
+            target.copy_to(windows, f"{BASE}/runtime/windows")
+            print(f"Neptune frontends copied ({', '.join(sorted(os.listdir(windows)))}).", flush=True)
         version = opts.root.parent / "runtime.json"
         if ok and version.is_file():
             target.copy_to(version, f"{BASE}/runtime/runtime.json")

@@ -489,6 +489,25 @@ extension ObeliskLinuxSession {
         try current.write(to: stamp, atomically: true, encoding: .utf8)
     }
 
+    /// The guest side of Neptune (d3d11, dxgi, d3d12) must match the runtime's nptunix and the host
+    /// vtest server. A prefix that Obelisk updated on the Mac carries another version's frontends:
+    /// on 22 Nov, v26.3.0-26 DLLs against the v26.3.0-25 stack presented 2 images and got 1 "shown"
+    /// event back, and Rocket League stopped on its first image. As Obelisk does, the runtime's own
+    /// unmodified copies (runtime/windows, copied with the rootfs) are put in the prefix before a launch.
+    private static func installNeptuneFrontends(into prefix: URL) throws {
+        let fm = FileManager.default
+        let source = linuxSupport.appendingPathComponent("runtime/windows", isDirectory: true)
+        guard let names = try? fm.contentsOfDirectory(atPath: source.path) else { return }
+        let system32 = prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        for name in names where name.lowercased().hasSuffix(".dll") {
+            let from = source.appendingPathComponent(name), to = system32.appendingPathComponent(name)
+            if fm.contentsEqual(atPath: from.path, andPath: to.path) { continue }
+            if fm.fileExists(atPath: to.path) { try fm.removeItem(at: to) }
+            try fm.copyItem(at: from, to: to)
+            LogStore.shared.log("[obelisk-linux] Neptune frontend \(name) installed from the runtime")
+        }
+    }
+
     /// Writes the guest arguments to a 0600 file created exclusively; the guest script deletes it.
     private static func writeArguments(_ arguments: [String], to url: URL) throws {
         try? FileManager.default.removeItem(at: url)
@@ -565,6 +584,7 @@ extension ObeliskLinuxSession {
                 let home = Self.gameHome(game.key)
                 try Self.applyLinks(in: Self.runtimeRoot, state: Self.runtimeState)
                 try Self.applyLinks(in: home.appendingPathComponent("prefix"), state: Self.prefixState(game.key))
+                try Self.installNeptuneFrontends(into: home.appendingPathComponent("prefix"))
                 let wine = try Self.prepareWine()
                 let script = home.appendingPathComponent(".obelisk-launch")
                 try? fm.removeItem(at: script)
