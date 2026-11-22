@@ -34,6 +34,7 @@ final class ObeliskLinuxSession: ObservableObject {
     private var linuxPointer = CGPoint.zero
     private var linuxKeys = Set<Int32>()
     private(set) var recentMaxFrameMs = 0.0
+    private var activeSwapMiB = 0
     private var core: Core?
     /// The running game's prefix key (mode .game).
     private var gameKey: String?
@@ -323,6 +324,8 @@ final class ObeliskLinuxSession: ObservableObject {
                                     "wsd_buffers_attached": buffersAttached,
                                     "status": status, "restart_required": requiresRestart,
                                     "confirmed_frames": shownFrames, "max_frame_ms": recentMaxFrameMs,
+                                    "swap_mib": activeSwapMiB,
+                                    "ram_budget_mib": 4500,
                                     "loading_stage": loadingProgress.current.key,
                                     "loading_observed": loadingProgress.observed.map(\.key)]
         result["state"] = running ? "running" : (exitCode == nil ? "failed" : "finished")
@@ -519,7 +522,7 @@ extension ObeliskLinuxSession {
         }
         if !complete(runtimeState) { return "The Linux runtime is missing or incomplete. Copy it with tools/obelisk/install-linux-runtime.py." }
         if !complete(prefixState(game.key)) { return "The Linux prefix for \(game.title) is missing or incomplete. Copy it with tools/obelisk/install-linux-runtime.py." }
-        return nil
+        return LinuxSwapSettings.selected().refusal(available: LinuxSwapSettings.freeBytes(at: linuxSupport))
     }
 
     /// The guest script: reads its arguments from a private file, deletes it, starts Wine,
@@ -654,6 +657,7 @@ extension ObeliskLinuxSession {
     /// Starts a library game under Wine Linux. Called by ContentView with JIT enabled and before any
     /// Wine iOS session or pool in this app run; the app must restart before another session.
     @MainActor func startGame(_ game: ObeliskLinuxGame, entry: LibraryEntry) {
+        let swap = LinuxSwapSettings.selected()
         guard !running, !requiresRestart else { return }
         guard LibraryModel.shared.current == nil, LibraryModel.sessionsThisRun == 0,
               !StikJITHelper.poolTaken, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
@@ -674,6 +678,7 @@ extension ObeliskLinuxSession {
         loadingProgress = LinuxLaunchProgress()
         try? loadingLog?.close(); loadingLog = nil
         gameKey = game.key
+        activeSwapMiB = swap.mebibytes
         desktopSize = CGSize(width: game.width, height: game.height)
         running = true
         output = ""
@@ -760,7 +765,7 @@ extension ObeliskLinuxSession {
                 loaded.setCodeCacheMax(192 << 20)
                 loaded.setExitCleanup { ObeliskLinuxSession.removeGameArguments() }
                 "launch".withCString { loaded.setStage($0) }
-                LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB starting")
+                LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB swap=\(swap.mebibytes)MiB ram_budget=4500MiB starting")
                 let argv = ["/bin/sh", "/home/user/.obelisk-launch", "/opt/game/" + game.program]
                 let strings = argv.map { strdup($0)! }
                 defer { strings.forEach { free($0) } }
@@ -769,7 +774,7 @@ extension ObeliskLinuxSession {
                 let result = Self.runtimeRoot.path.withCString { root in
                     log.path.withCString { logPath in
                         cArgs.withUnsafeBufferPointer { buffer in
-                            loaded.run(root, logPath, buffer.baseAddress, 8192, { _, status in
+                            loaded.run(root, logPath, buffer.baseAddress, Int32(swap.mebibytes), { _, status in
                                 DispatchQueue.main.async { ObeliskLinuxSession.shared.finished(status) }
                             }, nil)
                         }
@@ -828,6 +833,8 @@ struct ObeliskLinuxSettingsSection: View {
     @State private var installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
     @State private var confirmRemove = false
     @State private var removeError: String?
+    @AppStorage(LinuxSwapSettings.key) private var swapGiB = LinuxSwapPolicy.defaultGiB
+    @State private var freeStorage: Int64?
 
     /// The runtime's version (runtime.json copied with the rootfs) and copy date (state file).
     private var statusText: String {
@@ -842,6 +849,14 @@ struct ObeliskLinuxSettingsSection: View {
     var body: some View {
         Section {
             LabeledContent("Linux runtime", value: statusText)
+            Picker("Swap", selection: $swapGiB) {
+                ForEach(LinuxSwapPolicy.choices, id: \.self) { size in
+                    Text(size == 0 ? "Off" : "\(size) GiB").tag(size)
+                }
+            }.disabled(session.running || session.requiresRestart)
+            Text(swapStorageText).font(.caption).foregroundStyle(.secondary)
+            Text("The swap file is sparse but can grow up to the selected size. Off may increase memory pressure; compare device results before choosing it for a game.")
+                .font(.caption).foregroundStyle(.secondary)
             if let removeError { Text(removeError).font(.caption).foregroundStyle(.red) }
             if !session.running && !session.requiresRestart {
                 Button {} label: { Label(installed ? "Install again" : "Download and install", systemImage: "arrow.down.circle") }
@@ -863,7 +878,20 @@ struct ObeliskLinuxSettingsSection: View {
         } message: {
             Text("Games set to Wine Linux cannot start until it is installed again. Each game's Linux prefix (its settings and saves) is kept.")
         }
-        .onAppear { installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState) }
+        .onAppear {
+            installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
+            swapGiB = LinuxSwapPolicy(swapGiB).gibibytes
+            freeStorage = LinuxSwapSettings.freeBytes(at: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+        }
+        .onChange(of: swapGiB) { _, _ in
+            freeStorage = LinuxSwapSettings.freeBytes(at: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+        }
+    }
+
+    private var swapStorageText: String {
+        let free = freeStorage.map { String(format: "%.1f GiB free", Double($0) / 1_073_741_824) } ?? "Free storage unavailable"
+        let policy = LinuxSwapPolicy(swapGiB)
+        return free + (policy.gibibytes == 0 ? " · no swap file" : " · at least \(policy.gibibytes + 4) GiB required")
     }
 
     private func remove() {

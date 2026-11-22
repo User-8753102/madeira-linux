@@ -1,3 +1,19 @@
+# Madeira / Wine Linux — chargement et swap, 22/11
+
+Le chargement lit des marqueurs réels et retire l'écran au premier drawable
+confirmé. L'UI de jeu n'affiche que les libellés fixes, jamais le journal brut.
+Swap dans Réglages > Runtimes : Off/1/2/4/6/8 Gio, défaut 8. La taille choisie
+est figée au lancement ; pour un fichier non nul, il faut sa taille + 4 Gio libres.
+Le budget invité reste 4500 Mio. Off et 8 Gio doivent être comparés sur appareil.
+ADR-0038 et ADR-0039 documentent les limites et les essais attendus.
+
+L'archive LKD reconstruite est sélectionnée par `OBELISK_LKD_LIB` ; vérifier
+`lkd_set_ram_budget_mb` avec nm. Le snapshot natif 16/11 nécessite aussi les
+correctifs RAM/FS et le window-budget-menu.c fournis dans obelisk-ios. La commande
+`tools/obelisk/rebuild-lkd.sh VOILE_REPOSITORY OBELISK_REPOSITORY OUTPUT` produit
+une reconstruction native isolée et son SHA. Aucun fichier Windows du jeu ni EAC
+n'est modifié par ce travail. Le remote Madeira n'est pas poussé.
+
 # Session Madeira / Wine Linux — ABI 4 (22 novembre 2026)
 
 La route de jeu utilise désormais `LibraryModel.begin` et l'écran de session
