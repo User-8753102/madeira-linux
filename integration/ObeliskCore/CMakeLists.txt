@@ -18,6 +18,9 @@ set(FEX_BUILD "${OBELISK_BUILD_DIR}/fex-ios" CACHE PATH "FEX iOS build directory
 set(FEX_SRC "${OBELISK_VOILE_DIR}/fex" CACHE PATH "Patched FEX sources matching FEX_BUILD")
 set(OBELISK_FEXDARWIN_LIB "${OBELISK_BUILD_DIR}/fexdarwin-ios/libfexdarwin_ios.a" CACHE FILEPATH "fexdarwin iOS archive")
 set(OBELISK_LKD_LIB "${OBELISK_BUILD_DIR}/lkd-ios/lib/liblkd.a" CACHE FILEPATH "LKD iOS archive")
+# Rendering (ABI 3): Neptune vtest server and its Mesa/virgl archives (ios/ObeliskHello/render).
+# Empty = a build without rendering; md_obelisk_render_start then returns -ENOTSUP.
+set(OBELISK_RENDER_DIR "" CACHE PATH "obh-rendu-build directory (neptune-ios, prefix-ios)")
 foreach(lib OBELISK_FEXDARWIN_LIB OBELISK_LKD_LIB)
   if(NOT EXISTS "${${lib}}")
     message(FATAL_ERROR "Set ${lib} to an existing iOS archive")
@@ -29,6 +32,9 @@ add_library(ObeliskCore SHARED
   DisplayBridge.m
   "${OBELISK_DISPLAY_DIR}/WsdServer.m"
   "${OBELISK_IOS_DIR}/ObeliskHello/App/Engine.cpp"
+  "${OBELISK_IOS_DIR}/ObeliskHello/App/NeptuneServer.c"
+  "${OBELISK_IOS_DIR}/ObeliskHello/App/GamepadInput.m"
+  "${OBELISK_IOS_DIR}/ObeliskHello/App/MetalCounters.m"
   "${OBELISK_IOS_DIR}/FexHello/App/CodeArena.c")
 set_target_properties(ObeliskCore PROPERTIES
   FRAMEWORK TRUE FRAMEWORK_VERSION A
@@ -39,7 +45,7 @@ set_target_properties(ObeliskCore PROPERTIES
   C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN TRUE)
 target_include_directories(ObeliskCore PRIVATE
-  "${OBELISK_DISPLAY_DIR}" "${OBELISK_WSD_PROTOCOL_DIR}"
+  "${OBELISK_DISPLAY_DIR}" "${OBELISK_WSD_PROTOCOL_DIR}" "${OBELISK_VOILE_DIR}/input"
   "${OBELISK_IOS_DIR}/ObeliskHello/App"
   "${OBELISK_IOS_DIR}/FexHello/App"
   "${FEX_SRC}/FEXCore/include" "${FEX_BUILD}/include"
@@ -54,7 +60,7 @@ target_compile_definitions(ObeliskCore PRIVATE
 target_compile_options(ObeliskCore PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>" "$<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>")
 target_link_libraries(ObeliskCore PRIVATE
   "-framework Foundation" "-framework UIKit" "-framework Metal" "-framework QuartzCore"
-  "-framework AudioToolbox" "-framework AVFoundation"
+  "-framework AudioToolbox" "-framework AVFoundation" "-framework GameController"
   "${OBELISK_FEXDARWIN_LIB}"
   "${FEX_BUILD}/FEXCore/Source/libFEXCore.a"
   "${FEX_BUILD}/FEXCore/Source/libFEXCore_Base.a"
@@ -69,3 +75,13 @@ target_link_options(ObeliskCore PRIVATE
   # host import; keep every other unresolved reference a link error.
   "LINKER:-U,__mh_execute_header"
   "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/exports.txt")
+
+if(OBELISK_RENDER_DIR)
+  set(NPT "${OBELISK_RENDER_DIR}/neptune-ios")
+  target_compile_definitions(ObeliskCore PRIVATE OBH_WITH_NEPTUNE=1)
+  target_link_libraries(ObeliskCore PRIVATE
+    "${NPT}/vtest/virgl_test_server.p/meson-generated_.._.._src_gallium_u_format_table.c.o"
+    "${NPT}/vtest/libvtest.a" "${NPT}/src/libvirglrenderer.a" "${NPT}/src/libvirgl.a"
+    "${NPT}/src/gallium/libgallium.a" "${NPT}/src/mesa/libmesa.a"
+    "${OBELISK_RENDER_DIR}/prefix-ios/lib/libepoxy.a")
+endif()

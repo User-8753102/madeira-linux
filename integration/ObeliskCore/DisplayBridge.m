@@ -38,3 +38,5 @@ void md_obelisk_display_release_keys(void) { if (pthread_main_np()) wsd_ios_rele
 void md_obelisk_display_stats(uint32_t *windows, uint32_t *presents, uint32_t *buffers) {
     wsd_ios_stats(windows, presents, buffers);
 }
+
+uint64_t md_obelisk_display_take_max_frame_ns(void) { return wsd_ios_take_max_frame_ns(); }

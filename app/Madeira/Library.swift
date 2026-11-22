@@ -436,6 +436,15 @@ struct LibraryEntry: Codable, Identifiable {
     /// which leaves out the launcher's .NET runtime: it crashed in Wine Mono once
     /// the game had quit, so the session never ended cleanly.
     static let epicAntiCheatOffProgram: [String: String] = ["Sugar": "RocketLeague.exe"]
+    /// The engine this game runs on (ADR-0036 in obelisk-ios): nil or "ios" is Wine iOS,
+    /// "linux" is Wine Linux (ObeliskLinux.swift: LKD + FEX + Linux Wine, wsd, DXMT native),
+    /// offered only in builds that bundle it. One engine per app run. Optional, so older files decode.
+    var engine: String?
+    var runsOnWineLinux: Bool { engine == "linux" }
+    /// Wine Linux starts the game with its anti-cheat: the program that starts Easy Anti-Cheat
+    /// (validated on iPhone by ObeliskHello, 16 Nov 2026), never epicAntiCheatOffProgram.
+    /// Other Epic games start the program Epic names.
+    static let wineLinuxEpicProgram: [String: String] = ["Sugar": "Binaries/Win64/RocketLeague_EAC.exe"]
     /// Fastsync's per-game switches, used only while Settings › Sync engine is
     /// Fastsync: "Fast synchronization" (nil = on; off gives this game Wine's
     /// standard sync) and "Fast semaphore waits" (nil = off). Optional, so older

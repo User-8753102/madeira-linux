@@ -30,6 +30,25 @@ MD_OBELISK_API void md_obelisk_display_key(uint32_t code, int down, uint32_t mod
 MD_OBELISK_API void md_obelisk_display_release_keys(void);
 /* WSD protocol counters, not visible-frame FPS. */
 MD_OBELISK_API void md_obelisk_display_stats(uint32_t *windows, uint32_t *presents, uint32_t *buffers);
+/* Longest interval between two presented WSD frames since the last call, in ns. */
+MD_OBELISK_API uint64_t md_obelisk_display_take_max_frame_ns(void);
+
+/* ABI 3: game route (ADR-0036). Call before md_obelisk_run, on the main thread for the
+ * servers. directory is the private socket directory mounted at /run/obelisk. */
+/* Neptune vtest server (guest Mesa -> DXMT native). dxmt is the DXMTNative framework binary.
+ * Returns 0, -EALREADY if already running, -ENOTSUP if built without rendering. */
+MD_OBELISK_API int md_obelisk_render_start(const char *directory, const char *dxmt);
+/* Gamepad server (GameController -> guest input.sock). */
+MD_OBELISK_API int md_obelisk_input_start(const char *directory);
+MD_OBELISK_API void md_obelisk_metal_counters_install(void);
+MD_OBELISK_API void md_obelisk_metal_counters(uint64_t *libraries, uint64_t *pipelines);
+/* Largest FEX code buffer in the arena (0: FEX's own ceiling). */
+MD_OBELISK_API void md_obelisk_set_code_cache_max(size_t bytes);
+/* Called before the engine forces an exit (JIT arena exhausted). */
+MD_OBELISK_API void md_obelisk_set_exit_cleanup(void (*fn)(void));
+/* Stage name and ProcessInfo.ThermalState, repeated in each 1 Hz engine report. */
+MD_OBELISK_API void md_obelisk_set_stage(const char *name);
+MD_OBELISK_API void md_obelisk_set_thermal(int state);
 
 #ifdef __cplusplus
 }

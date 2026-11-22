@@ -11,9 +11,12 @@ struct ObeliskLinuxDesktopView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Wine Linux · Notepad").font(.headline)
+                Text(session.mode == .game ? "Wine Linux · \(session.gameTitle)" : "Wine Linux · Notepad").font(.headline)
                 Spacer()
                 Button(keyboardVisible ? "Hide keyboard" : "Keyboard") { keyboardVisible.toggle() }
+                if session.mode == .game && session.running {
+                    Button("Quit game", role: .destructive) { session.requestGameStop() }
+                }
                 Button("Back") { session.showDesktop = false }
             }.padding(.horizontal).padding(.vertical, 10)
             ObeliskDesktopSurface(keyboardVisible: keyboardVisible)
@@ -43,7 +46,7 @@ private struct ObeliskDesktopSurface: UIViewRepresentable {
 
 private final class ObeliskDesktopUIView: UIView, UIKeyInput {
     private let session = ObeliskLinuxSession.shared
-    private let guest = CGSize(width: 1280, height: 720)
+    private var guest: CGSize { session.desktopSize }
     private var activeTouch: UITouch?
     private var lastPoint = CGPoint.zero
     private var scrolling = false

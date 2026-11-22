@@ -1,5 +1,12 @@
 # Obelisk core packaging experiment
 
+**22 Nov 2026, ABI 3 (ADR-0036 in obelisk-ios):** the framework also carries the game route:
+Neptune's vtest server (guest Mesa to DXMT native, `OBELISK_RENDER_DIR`), the GameController
+server (`md_obelisk_input_start`) and the engine settings ObeliskHello used for Rocket League.
+Madeira offers an Engine choice (Wine iOS / Wine Linux) on Epic games' details page.
+Build inputs: `MADEIRA_OBELISK_DXMT_FRAMEWORK` embeds DXMTNative.framework. The rootfs and the
+game's Linux prefix are copied by cable with `tools/obelisk/install-linux-runtime.py`.
+
 This target packages an existing Obelisk iOS Engine/FEXDarwin/LKD build into a
 framework. It is an experimental Linux diagnostic route, not a playable game backend. The initial
 local probe uses the matching `obelisk-hello` sources and `obelisk-hello-src/build`

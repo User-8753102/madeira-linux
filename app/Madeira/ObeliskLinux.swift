@@ -6,7 +6,7 @@ import QuartzCore
 /// Offline Linux command and graphical Notepad probes. Store handoffs, library
 /// game launches, touch-control layouts and the native HUD are not connected yet.
 final class ObeliskLinuxSession: ObservableObject {
-    enum Mode: String { case diagnostic, notepad }
+    enum Mode: String { case diagnostic, notepad, game }
     static let shared = ObeliskLinuxSession()
     static var bundled: Bool {
         guard let folder = Bundle.main.privateFrameworksURL else { return false }
@@ -22,7 +22,13 @@ final class ObeliskLinuxSession: ObservableObject {
     @Published private(set) var windowsCreated: UInt32 = 0
     @Published private(set) var presentations: UInt32 = 0
     @Published private(set) var buffersAttached: UInt32 = 0
+    /// The WSD desktop size: 1280x720 for the probes, the game's own resolution for a game.
+    @Published private(set) var desktopSize = CGSize(width: 1280, height: 720)
+    /// The library title of the running game (mode .game).
+    @Published private(set) var gameTitle = ""
     private var core: Core?
+    /// The running game's prefix key (mode .game).
+    private var gameKey: String?
     private var logURL: URL?
     private var timer: Timer?
 
@@ -41,6 +47,13 @@ final class ObeliskLinuxSession: ObservableObject {
         typealias Key = @convention(c) (UInt32, Int32, UInt32) -> Void
         typealias Release = @convention(c) () -> Void
         typealias Stats = @convention(c) (UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?) -> Void
+        typealias ServerStart = @convention(c) (UnsafePointer<CChar>?) -> Int32
+        typealias RenderStart = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32
+        typealias Void0 = @convention(c) () -> Void
+        typealias SizeSetter = @convention(c) (Int) -> Void
+        typealias Cleanup = @convention(c) (@convention(c) () -> Void) -> Void
+        typealias StageSetter = @convention(c) (UnsafePointer<CChar>?) -> Void
+        typealias IntSetter = @convention(c) (Int32) -> Void
         let handle: UnsafeMutableRawPointer
         let arena: Arena
         let run: Run
@@ -54,6 +67,14 @@ final class ObeliskLinuxSession: ObservableObject {
         let key: Key
         let release: Release
         let stats: Stats
+        // ABI 3: game route (ADR-0036).
+        let renderStart: RenderStart
+        let inputStart: ServerStart
+        let metalCountersInstall: Void0
+        let setCodeCacheMax: SizeSetter
+        let setExitCleanup: Cleanup
+        let setStage: StageSetter
+        let setThermal: IntSetter
 
         init() throws {
             guard let path = Bundle.main.privateFrameworksURL?.appendingPathComponent("ObeliskCore.framework/ObeliskCore").path,
@@ -67,7 +88,7 @@ final class ObeliskLinuxSession: ObservableObject {
             // Retain the image for the lifetime of the app, including after exit.
             self.handle = handle
             let version = try symbol("md_obelisk_abi_version", Version.self)
-            guard version() == 2 else { throw Failure.message("Unsupported Obelisk core ABI.") }
+            guard version() == 3 else { throw Failure.message("Unsupported Obelisk core ABI (\(version()), expected 3).") }
             arena = try symbol("md_obelisk_arena_open", Arena.self)
             run = try symbol("md_obelisk_run", Run.self)
             probe = try symbol("md_obelisk_jit_probe", Probe.self)
@@ -80,6 +101,13 @@ final class ObeliskLinuxSession: ObservableObject {
             key = try symbol("md_obelisk_display_key", Key.self)
             release = try symbol("md_obelisk_display_release_keys", Release.self)
             stats = try symbol("md_obelisk_display_stats", Stats.self)
+            renderStart = try symbol("md_obelisk_render_start", RenderStart.self)
+            inputStart = try symbol("md_obelisk_input_start", ServerStart.self)
+            metalCountersInstall = try symbol("md_obelisk_metal_counters_install", Void0.self)
+            setCodeCacheMax = try symbol("md_obelisk_set_code_cache_max", SizeSetter.self)
+            setExitCleanup = try symbol("md_obelisk_set_exit_cleanup", Cleanup.self)
+            setStage = try symbol("md_obelisk_set_stage", StageSetter.self)
+            setThermal = try symbol("md_obelisk_set_thermal", IntSetter.self)
         }
     }
 
@@ -206,7 +234,11 @@ final class ObeliskLinuxSession: ObservableObject {
         timer?.invalidate(); timer = nil
         refreshOutput()
         let passed = code == 0 && (mode == .diagnostic ? commandMarkersFound() : windowsCreated > 0 && presentations > 0)
-        if mode == .notepad {
+        if mode == .game { showDesktop = false }
+        if mode == .game {
+            status = "\(gameTitle) (Wine Linux) ended with status \(code). Restart Madeira before another session."
+            gameFinished()
+        } else if mode == .notepad {
             status = "Linux Notepad ended with status \(code). Restart before another session."
         } else {
             status = passed ? "Wine Linux passed: version and Windows cmd returned successfully. Restart before another session."
@@ -243,7 +275,7 @@ final class ObeliskLinuxSession: ObservableObject {
     }
 
     func refreshOutput() {
-        if mode == .notepad, let core {
+        if mode != .diagnostic, let core {
             var windows: UInt32 = 0, presents: UInt32 = 0, buffers: UInt32 = 0
             core.stats(&windows, &presents, &buffers)
             if windows != windowsCreated || presents != presentations || buffers != buffersAttached {
@@ -327,6 +359,313 @@ final class ObeliskLinuxSession: ObservableObject {
     }
 }
 
+// MARK: - Game route (ADR-0036)
+
+/// What a Wine Linux game launch needs, worked out by ContentView from the library entry.
+struct ObeliskLinuxGame {
+    /// Stable key for the game's Linux prefix (the Epic app name, else the entry id).
+    let key: String
+    let title: String
+    /// The game's install folder on the host, mounted read-only at /opt/game.
+    let folder: URL
+    /// The program inside that folder, with "/" separators ("Binaries/Win64/RocketLeague_EAC.exe").
+    let program: String
+    /// Guest arguments, one per element. They may hold a one-use Epic code: never logged.
+    var arguments: [String]
+    /// WSD desktop size.
+    let width: Int
+    let height: Int
+    /// JIT arena size in MiB.
+    let arenaMB: Int
+}
+
+extension ObeliskLinuxSession {
+    /// Copied by cable (tools/obelisk/install-linux-runtime.py): Obelisk's Debian rootfs and, per game,
+    /// a Linux Wine prefix. Each copy has a state file that reads "complète" once sizes were checked.
+    static var linuxSupport: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("ObeliskLinux", isDirectory: true)
+    }
+    static var runtimeRoot: URL { linuxSupport.appendingPathComponent("runtime/root", isDirectory: true) }
+    static var runtimeState: URL { linuxSupport.appendingPathComponent("runtime/root.etat") }
+    static func gameHome(_ key: String) -> URL { linuxSupport.appendingPathComponent("games/\(key)", isDirectory: true) }
+    static func prefixState(_ key: String) -> URL { gameHome(key).appendingPathComponent("prefix.etat") }
+    static func complete(_ state: URL) -> Bool { ((try? String(contentsOf: state, encoding: .utf8)) ?? "").hasPrefix("complète") }
+
+    /// Why this game cannot start under Wine Linux yet, or nil.
+    static func missing(for game: ObeliskLinuxGame) -> String? {
+        let fm = FileManager.default
+        if !bundled { return "This build of Madeira has no Wine Linux engine." }
+        if !fm.fileExists(atPath: game.folder.appendingPathComponent(game.program).path) {
+            return "\(game.program) is missing from the game folder."
+        }
+        if !complete(runtimeState) { return "The Linux runtime is missing or incomplete. Copy it with tools/obelisk/install-linux-runtime.py." }
+        if !complete(prefixState(game.key)) { return "The Linux prefix for \(game.title) is missing or incomplete. Copy it with tools/obelisk/install-linux-runtime.py." }
+        return nil
+    }
+
+    /// The guest script: reads its arguments from a private file, deletes it, starts Wine,
+    /// then waits for the app's stop request (Wine's launcher may exit while the game runs).
+    private static let launchScript = """
+    #!/bin/sh
+    set +x
+    set -u
+    args_file=/home/user/.obelisk-args
+    stop_file=/home/user/.obelisk-stop
+    exe=$1
+    [ -f "$args_file" ] || { echo "[linux-game] arguments missing" >&2; exit 2; }
+    set --
+    while IFS= read -r arg; do set -- "$@" "$arg"; done < "$args_file"
+    rm -f -- "$args_file"
+    [ ! -e "$args_file" ] || { echo "[linux-game] arguments not deleted" >&2; exit 2; }
+    echo "[linux-game] $# arguments read and deleted" >&2
+    export USER=user LOGNAME=user LANG=en_US.UTF-8 WINEARCH=win64 WINEPREFIX=/home/user/prefix
+    export WINEDLLOVERRIDES='mscoree,mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12=n'
+    export VTEST_SOCKET_NAME=/run/obelisk/vtest.sock NPT_DEBUG=force_vtest WSD_SOCKET=/run/obelisk/wsd.sock
+    export TZ=${TZ:-CET-1CEST,M3.5.0,M10.5.0/3}
+    cd "$(dirname "$exe")"
+    /opt/wine/bin/wineserver -p0
+    /opt/wine/bin/wine "$exe" "$@" &
+    game=$!
+    set --
+    echo "[linux-game] stage=game" >&2
+    status=
+    while :; do
+        if [ -z "$status" ] && ! kill -0 "$game" 2>/dev/null; then
+            wait "$game"; status=$?
+            echo "[linux-game] launcher ended, status $status; waiting for the stop request" >&2
+        fi
+        if [ -e "$stop_file" ]; then /opt/wine/bin/wineserver -k; break; fi
+        sleep 15
+    done
+    exit "${status:-0}"
+    """
+
+    /// Wine from the bundle (the same build as the diagnostic), copied once to Application Support.
+    private static func prepareWine() throws -> URL {
+        let fm = FileManager.default
+        guard let source = Bundle.main.url(forResource: "obelisk-guestfiles", withExtension: nil),
+              let version = try? String(contentsOf: source.appendingPathComponent("runtime-id.txt"), encoding: .utf8) else {
+            throw Failure.message("The Linux guest runtime is missing from this build.")
+        }
+        let wine = linuxSupport.appendingPathComponent("wine", isDirectory: true)
+        let stamp = linuxSupport.appendingPathComponent("wine.runtime-id")
+        if (try? String(contentsOf: stamp, encoding: .utf8)) != version || !fm.fileExists(atPath: wine.path) {
+            if fm.fileExists(atPath: wine.path) { try fm.removeItem(at: wine) }
+            try fm.createDirectory(at: linuxSupport, withIntermediateDirectories: true)
+            try fm.copyItem(at: source.appendingPathComponent("wine"), to: wine)
+            if let items = fm.enumerator(at: wine, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey]) {
+                for case let url as URL in items {
+                    let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+                    if values.isSymbolicLink != true && values.isDirectory != true { chmod(url.path, 0o755) }
+                }
+            }
+            try version.write(to: stamp, atomically: true, encoding: .utf8)
+        }
+        return wine
+    }
+
+    /// devicectl drops links whose target holds "..": the copy script lists them in .obelisk-liens
+    /// (path TAB target); they are made again once per completed copy (as ObeliskHello does).
+    private static func applyLinks(in dir: URL, state: URL) throws {
+        let fm = FileManager.default
+        let stamp = dir.appendingPathComponent(".obelisk-liens.fait")
+        let current = (try? String(contentsOf: state, encoding: .utf8)) ?? ""
+        if (try? String(contentsOf: stamp, encoding: .utf8)) == current { return }
+        guard let list = try? String(contentsOf: dir.appendingPathComponent(".obelisk-liens"), encoding: .utf8) else {
+            try current.write(to: stamp, atomically: true, encoding: .utf8); return
+        }
+        for line in list.split(separator: "\n") {
+            let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
+            guard parts.count == 2, !parts[0].hasPrefix("/"), !parts[0].split(separator: "/").contains("..") else { continue }
+            let path = dir.appendingPathComponent(parts[0])
+            var st = stat()
+            if lstat(path.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFDIR { continue }
+                try fm.removeItem(at: path)
+            }
+            try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: path.path, withDestinationPath: parts[1])
+        }
+        try current.write(to: stamp, atomically: true, encoding: .utf8)
+    }
+
+    /// Writes the guest arguments to a 0600 file created exclusively; the guest script deletes it.
+    private static func writeArguments(_ arguments: [String], to url: URL) throws {
+        try? FileManager.default.removeItem(at: url)
+        var data = Data(arguments.map { $0.replacingOccurrences(of: "\n", with: " ") + "\n" }.joined().utf8)
+        defer { data.resetBytes(in: 0..<data.count) }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.message("The guest arguments file was refused (\(errno)).") }
+        let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        fsync(fd); close(fd)
+        guard written == data.count else { try? FileManager.default.removeItem(at: url); throw Failure.message("The guest arguments were not fully written.") }
+    }
+
+    /// Settings validated by ObeliskHello's Rocket League runs on iPhone (16 Nov, HANDOFF and ADR-0026 to 0032).
+    private static func applyGameEnvironment() {
+        for (key, value) in [
+            ("LKD_SWAP_MIN_MB", "1"), ("LKD_RAM_BUDGET_MB", "4500"), ("OBH_RAM_BUDGET_MENU_MB", "0"),
+            ("OBH_JIT_PARK_FUTEX", "1"), ("OBH_CONTEXT_CAPS", "4"), ("OBH_GAME_GENERATION", "1"),
+            ("OBH_LOOKUP_VM_GB", "4"), ("OBH_FEX_CONFIG", "MULTIBLOCK=1"), ("OBH_MULTIBLOCK_GAME_ONLY", "1"),
+            ("OBH_SMC_GAME_NONE", "1"), ("OBH_JIT_PARK_LAZY", "1"), ("OBH_JIT_PARK_NTSYNC", "1"),
+            ("LKD_FS_CACHE", "1"), ("FEXDARWIN_ROOT_RO", "1"),
+        ] { setenv(key, value, 1) }
+        for key in ["OBH_PROFILE", "LKD_FS_STATS", "FEXDARWIN_GUARD_EXCLUDE", "OBH_UNCAPPED", "OBH_NO_ARENA", "OBH_TRACE_SIGNALS"] { unsetenv(key) }
+    }
+
+    /// Starts a library game under Wine Linux. Called by ContentView with JIT enabled and before any
+    /// Wine iOS session or pool in this app run; the app must restart before another session.
+    func startGame(_ game: ObeliskLinuxGame) {
+        guard !running, !requiresRestart else { return }
+        guard LibraryModel.shared.current == nil, LibraryModel.sessionsThisRun == 0,
+              !StikJITHelper.poolTaken, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+            status = "Restart Madeira before starting a Wine Linux game. Wine iOS has already used this app process."
+            return
+        }
+        if let problem = Self.missing(for: game) { status = problem; return }
+        guard jit_check_debugged() else { status = "Enable JIT, then start the game again."; return }
+        let loaded: Core
+        do { loaded = try Core() } catch { status = error.localizedDescription; return }
+        guard let dxmt = Bundle.main.privateFrameworksURL?.appendingPathComponent("DXMTNative.framework/DXMTNative"),
+              FileManager.default.fileExists(atPath: dxmt.path) else {
+            status = "DXMTNative.framework is missing from this build."; return
+        }
+        core = loaded
+        mode = .game
+        gameTitle = game.title
+        gameKey = game.key
+        desktopSize = CGSize(width: game.width, height: game.height)
+        running = true
+        output = ""
+        requiresRestart = true
+        status = "Preparing \(game.title) under Wine Linux…"
+        let socketDirectory: String
+        do {
+            socketDirectory = try Self.prepareSocketDirectory()
+            var rc = socketDirectory.withCString { loaded.displayStart($0, Int32(game.width), Int32(game.height)) }
+            guard rc == 0 else { throw Failure.message("The Linux window server failed to start (\(rc)).") }
+            loaded.metalCountersInstall()
+            rc = socketDirectory.withCString { dir in dxmt.path.withCString { loaded.renderStart(dir, $0) } }
+            guard rc == 0 else { throw Failure.message("The Linux renderer failed to start (\(rc)).") }
+            rc = socketDirectory.withCString { loaded.inputStart($0) }
+            guard rc == 0 else { throw Failure.message("The Linux controller server failed to start (\(rc)).") }
+        } catch {
+            running = false
+            status = error.localizedDescription + " Restart Madeira."
+            writeResult(exitCode: nil, verified: false)
+            return
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
+        showDesktop = true
+        var arguments = game.arguments
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { for i in arguments.indices { arguments[i] = "" } }
+            do {
+                let fm = FileManager.default
+                let home = Self.gameHome(game.key)
+                try Self.applyLinks(in: Self.runtimeRoot, state: Self.runtimeState)
+                try Self.applyLinks(in: home.appendingPathComponent("prefix"), state: Self.prefixState(game.key))
+                let wine = try Self.prepareWine()
+                let script = home.appendingPathComponent(".obelisk-launch")
+                try? fm.removeItem(at: script)
+                try Self.launchScript.write(to: script, atomically: true, encoding: .utf8)
+                chmod(script.path, 0o755)
+                try? fm.removeItem(at: home.appendingPathComponent(".obelisk-stop"))
+                try Self.writeArguments(arguments, to: home.appendingPathComponent(".obelisk-args"))
+                let logs = LibraryModel.documents.appendingPathComponent("logs", isDirectory: true)
+                try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+                let log = logs.appendingPathComponent("obelisk-linux-game-\(UUID().uuidString).log")
+                DispatchQueue.main.async {
+                    self.logURL = log
+                    self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                        loaded.setThermal(Int32(ProcessInfo.processInfo.thermalState.rawValue))
+                        self.refreshOutput()
+                    }
+                }
+                for path in [wine.path, home.path, game.folder.path, socketDirectory] where path.contains(";") || path.contains("=") {
+                    throw Failure.message("A Linux mount path contains a separator: \(path)")
+                }
+                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path):ro;/run/obelisk=\(socketDirectory)", 1)
+                Self.applyGameEnvironment()
+                setenv("FEXDARWIN_TRACE", "0", 1)
+
+                guard let pool = StikJITHelper.allocatePool(poolSize: game.arenaMB << 20) else {
+                    throw Failure.message(StikJITHelper.poolFailure ?? "Linux JIT pool allocation failed.")
+                }
+                guard StikJITHelper.poolHole == nil, StikJITHelper.poolHole2 == nil else {
+                    throw Failure.message("Wine Linux needs a contiguous JIT pool. Restart with split-pool options disabled.")
+                }
+                guard UInt(bitPattern: pool.rx) < 0x10_0000_0000 else {
+                    throw Failure.message(String(format: "The JIT pool landed at 0x%lx, above 64 GiB, where JIT code does not run. Restart Madeira.", UInt(bitPattern: pool.rx)))
+                }
+                var details = [CChar](repeating: 0, count: 1024)
+                if let error = loaded.arena(pool.rx, pool.size, &details, details.count) {
+                    throw Failure.message(String(cString: error) + ": " + String(cString: details))
+                }
+                StikJITHelper.detachDebugger()
+                guard loaded.probe(pool.rx, pool.rw) == 42 else { throw Failure.message("The Linux JIT probe did not return 42.") }
+                // 16 Nov: 192 MiB per code buffer; 384 MiB no longer fitted in a fragmented arena.
+                loaded.setCodeCacheMax(192 << 20)
+                loaded.setExitCleanup { ObeliskLinuxSession.removeGameArguments() }
+                "launch".withCString { loaded.setStage($0) }
+                LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB starting")
+                DispatchQueue.main.async { self.status = "\(game.title) is starting under Wine Linux…" }
+                let argv = ["/bin/sh", "/home/user/.obelisk-launch", "/opt/game/" + game.program]
+                let strings = argv.map { strdup($0)! }
+                defer { strings.forEach { free($0) } }
+                var cArgs: [UnsafePointer<CChar>?] = strings.map { UnsafePointer($0) }
+                cArgs.append(nil)
+                let result = Self.runtimeRoot.path.withCString { root in
+                    log.path.withCString { logPath in
+                        cArgs.withUnsafeBufferPointer { buffer in
+                            loaded.run(root, logPath, buffer.baseAddress, 8192, { _, status in
+                                DispatchQueue.main.async { ObeliskLinuxSession.shared.finished(status) }
+                            }, nil)
+                        }
+                    }
+                }
+                guard result == 0 else { throw Failure.message("The Linux engine refused to start (\(result)).") }
+            } catch {
+                Self.removeGameArguments()
+                DispatchQueue.main.async {
+                    self.running = false
+                    self.showDesktop = false
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    self.timer?.invalidate(); self.timer = nil
+                    self.status = error.localizedDescription + " Restart Madeira before another session."
+                    self.writeResult(exitCode: nil, verified: false)
+                }
+            }
+        }
+    }
+
+    /// Asks the guest script to stop Wine. If the game has not exited 20 s later, the app exits.
+    func requestGameStop() {
+        guard mode == .game, running, let key = currentGameKey else { return }
+        FileManager.default.createFile(atPath: Self.gameHome(key).appendingPathComponent(".obelisk-stop").path, contents: nil)
+        status = "Stopping \(gameTitle)…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+            guard self.running else { return }
+            Self.removeGameArguments()
+            LogStore.shared.log("[obelisk-linux] the game did not exit 20 s after the stop request: exiting Madeira")
+            exit(0)
+        }
+    }
+
+    private var currentGameKey: String? { gameKey }
+
+    /// Deletes any guest arguments file left behind (it can hold a one-use Epic code).
+    static func removeGameArguments() {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: linuxSupport.appendingPathComponent("games").path) else { return }
+        for name in names { unlink(gameHome(name).appendingPathComponent(".obelisk-args").path) }
+    }
+
+    fileprivate func gameFinished() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        Self.removeGameArguments()
+    }
+}
+
 struct ObeliskLinuxSettingsSection: View {
     @ObservedObject private var session = ObeliskLinuxSession.shared
     var body: some View {
@@ -335,7 +674,7 @@ struct ObeliskLinuxSettingsSection: View {
                 .disabled(session.running || session.requiresRestart)
             Button("Notepad · Wine Linux") { session.start(mode: .notepad) }
                 .disabled(session.running || session.requiresRestart)
-            if session.mode == .notepad && session.requiresRestart {
+            if session.mode != .diagnostic && session.requiresRestart {
                 Button("Show Linux desktop") { session.showDesktop = true }
             }
             if session.running { ProgressView() }

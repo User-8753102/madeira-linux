@@ -1,10 +1,13 @@
 #include "ObeliskCore.h"
 #include "Engine.h"
+#include "NeptuneServer.h"
+#include "GamepadInput.h"
+#include "MetalCounters.h"
 #include <errno.h>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 
-uint32_t md_obelisk_abi_version(void) { return 2; }
+uint32_t md_obelisk_abi_version(void) { return 3; }
 
 const char *md_obelisk_arena_open(void *rx, size_t size, char *details, size_t capacity) {
     if (!rx || !size || !details || !capacity) return "Invalid JIT arena arguments";
@@ -31,3 +34,20 @@ int md_obelisk_run(const char *rootfs, const char *log_path,
         !argv || !argv[0] || !*argv[0] || swap_mb < 0 || !done) return -EINVAL;
     return obh_run(rootfs, log_path, argv, swap_mb, done, context);
 }
+
+int md_obelisk_render_start(const char *directory, const char *dxmt) {
+    if (!directory || !*directory || !dxmt || !*dxmt) return -EINVAL;
+    return obh_neptune_start(directory, dxmt);
+}
+
+int md_obelisk_input_start(const char *directory) {
+    if (!directory || !*directory) return -EINVAL;
+    return obh_input_start(directory);
+}
+
+void md_obelisk_metal_counters_install(void) { obh_metal_counters_install(); }
+void md_obelisk_metal_counters(uint64_t *libraries, uint64_t *pipelines) { obh_metal_counters(libraries, pipelines); }
+void md_obelisk_set_code_cache_max(size_t bytes) { obh_set_code_cache_max(bytes); }
+void md_obelisk_set_exit_cleanup(void (*fn)(void)) { obh_set_exit_cleanup(fn); }
+void md_obelisk_set_stage(const char *name) { if (name) obh_set_stage(name); }
+void md_obelisk_set_thermal(int state) { obh_set_thermal(state); }
