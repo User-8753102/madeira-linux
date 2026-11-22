@@ -666,28 +666,91 @@ extension ObeliskLinuxSession {
     }
 }
 
+/// Settings › Runtimes › Wine Linux, presented like Madeira's other runtimes: what is installed,
+/// install, remove. The diagnostics (wine --version, Notepad) moved under their own page.
 struct ObeliskLinuxSettingsSection: View {
     @ObservedObject private var session = ObeliskLinuxSession.shared
+    @State private var installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
+    @State private var confirmRemove = false
+    @State private var removeError: String?
+
+    /// The runtime's version (runtime.json copied with the rootfs) and copy date (state file).
+    private var statusText: String {
+        guard installed else { return "Not installed" }
+        let base = ObeliskLinuxSession.linuxSupport.appendingPathComponent("runtime")
+        let version = (try? Data(contentsOf: base.appendingPathComponent("runtime.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            .flatMap { $0["version"] as? String }
+        return "Installed" + (version.map { " (\($0))" } ?? "")
+    }
+
     var body: some View {
         Section {
-            Button("Test Wine Linux") { session.start() }
-                .disabled(session.running || session.requiresRestart)
-            Button("Notepad · Wine Linux") { session.start(mode: .notepad) }
-                .disabled(session.running || session.requiresRestart)
-            if session.mode != .diagnostic && session.requiresRestart {
-                Button("Show Linux desktop") { session.showDesktop = true }
-            }
-            if session.running { ProgressView() }
-            Text(session.status).font(.footnote)
-            if !session.output.isEmpty {
-                NavigationLink("Linux test output") {
-                    ScrollView { Text(session.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding() }
-                        .navigationTitle("Wine Linux output")
+            LabeledContent("Linux runtime", value: statusText)
+            if let removeError { Text(removeError).font(.caption).foregroundStyle(.red) }
+            if !session.running && !session.requiresRestart {
+                Button {} label: { Label(installed ? "Install again" : "Download and install", systemImage: "arrow.down.circle") }
+                    .disabled(true)
+                Text("The download from Madeira's GitHub release is not available yet. Until then the runtime is copied from a Mac with tools/obelisk/install-linux-runtime.py.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if installed {
+                    Button("Remove the runtime", role: .destructive) { confirmRemove = true }
                 }
             }
-        } header: { Text("Wine Linux · Experimental") } footer: {
-            Text("Separate Linux prefix. Enable JIT first; Madeira handles debugger detachment. Restart before changing engines. The Linux desktop currently offers basic touch and keyboard input; games, store handoffs and the Madeira HUD are not connected yet.")
+            NavigationLink("Diagnostics") { ObeliskLinuxDiagnosticsView() }
+        } header: {
+            Text("Wine Linux · Experimental")
+        } footer: {
+            Text("Wine Linux runs a game in a Linux environment (Obelisk's engine: LKD, FEX and Linux Wine), with its anti-cheat, from its own Linux prefix. Choose it per game in Game details › Engine. Madeira has to restart before switching engines.")
         }
-        .fullScreenCover(isPresented: $session.showDesktop) { ObeliskLinuxDesktopView() }
+        .confirmationDialog("Remove the Linux runtime?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { remove() }
+        } message: {
+            Text("Games set to Wine Linux cannot start until it is installed again. Each game's Linux prefix (its settings and saves) is kept.")
+        }
+        .onAppear { installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState) }
+    }
+
+    private func remove() {
+        let fm = FileManager.default
+        do {
+            for name in ["runtime", "wine", "wine.runtime-id"] {
+                let url = ObeliskLinuxSession.linuxSupport.appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+            }
+            removeError = nil
+        } catch { removeError = error.localizedDescription }
+        installed = ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
+    }
+}
+
+/// The 21 Nov probes: wine --version and cmd, then Notepad through WSD.
+struct ObeliskLinuxDiagnosticsView: View {
+    @ObservedObject private var session = ObeliskLinuxSession.shared
+    var body: some View {
+        Form {
+            Section {
+                Button("Test Wine Linux") { session.start() }
+                    .disabled(session.running || session.requiresRestart)
+                Button("Notepad · Wine Linux") { session.start(mode: .notepad) }
+                    .disabled(session.running || session.requiresRestart)
+                if session.mode != .diagnostic && session.requiresRestart {
+                    Button("Show Linux desktop") { session.showDesktop = true }
+                }
+                if session.running { ProgressView() }
+                Text(session.status).font(.footnote)
+                if !session.output.isEmpty {
+                    NavigationLink("Linux test output") {
+                        ScrollView { Text(session.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding() }
+                            .navigationTitle("Wine Linux output")
+                    }
+                }
+            } footer: {
+                Text("Each test uses the small runtime bundled with this build and a separate Linux prefix. Madeira has to restart after a test.")
+            }
+        }
+        .navigationTitle("Wine Linux diagnostics")
+        .fullScreenCover(isPresented: Binding(get: { session.showDesktop && session.mode == .notepad },
+                                              set: { session.showDesktop = $0 })) { ObeliskLinuxDesktopView() }
     }
 }

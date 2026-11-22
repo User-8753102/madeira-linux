@@ -163,6 +163,10 @@ def main():
     if opts.only in (None, "root"):
         with tempfile.TemporaryDirectory(prefix="obelisk-root-", dir=opts.root.parent) as tmp:
             ok &= copy(target, "root", staged(opts.root, tmp, ()), f"{BASE}/runtime/root", f"{BASE}/runtime/root.etat")
+        version = opts.root.parent / "runtime.json"
+        if ok and version.is_file():
+            target.copy_to(version, f"{BASE}/runtime/runtime.json")
+            print(f"runtime.json copied ({json.load(open(version)).get('version', '?')}).", flush=True)
     if opts.only in (None, "prefix"):
         home = f"{BASE}/games/{opts.game_key}"
         with tempfile.TemporaryDirectory(prefix="obelisk-prefix-") as tmp:

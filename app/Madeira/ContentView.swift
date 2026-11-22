@@ -1533,6 +1533,8 @@ struct ContentView: View {
     /// replaces both bodies below, and a running library session gets the
     /// full-screen `sessionBody`.
     @ObservedObject private var library = LibraryModel.shared
+    /// ADR-0036: a Wine Linux game's surface, presented over the library.
+    @ObservedObject private var obeliskLinux = ObeliskLinuxSession.shared
     /// "Use New Interface" (actionButtons) applies at the next start.
     @State private var showFrontendRestart = false
 
@@ -1569,6 +1571,8 @@ struct ContentView: View {
             }
             .navigationTitle("Madeira")
             .navigationBarTitleDisplayMode(.inline)
+            .fullScreenCover(isPresented: Binding(get: { obeliskLinux.showDesktop && obeliskLinux.mode == .game },
+                                                  set: { obeliskLinux.showDesktop = $0 })) { ObeliskLinuxDesktopView() }
             .toolbarBackground(.regularMaterial, for: .navigationBar)
             // The library keeps a material bar only before iOS 26. From iOS 26 the
             // system draws its soft scroll edge effect instead: content scrolls
