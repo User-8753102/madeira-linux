@@ -9,6 +9,33 @@ struct ObeliskLinuxDesktopView: View {
     @State private var keyboardVisible = false
 
     var body: some View {
+        if session.mode == .game { gameBody } else { probeBody }
+    }
+
+    /// A game: the surface fills the screen, as Madeira's own sessions do, with a menu button.
+    private var gameBody: some View {
+        ZStack(alignment: .topTrailing) {
+            ObeliskDesktopSurface(keyboardVisible: keyboardVisible)
+                .ignoresSafeArea()
+            Menu {
+                Text(session.status)
+                Button(keyboardVisible ? "Hide keyboard" : "Keyboard", systemImage: "keyboard") { keyboardVisible.toggle() }
+                Button("Back to Madeira", systemImage: "rectangle.portrait.and.arrow.right") { session.showDesktop = false }
+                Button("Quit game", systemImage: "xmark.circle", role: .destructive) { session.requestGameStop() }
+                    .disabled(!session.running)
+            } label: {
+                Image(systemName: "line.3.horizontal.circle.fill")
+                    .font(.title2).foregroundStyle(.white.opacity(0.7)).padding(12)
+            }
+        }
+        .background(Color.black)
+        .statusBarHidden()
+        .persistentSystemOverlays(.hidden)
+        .preferredColorScheme(.dark)
+        .onDisappear { session.releaseKeys() }
+    }
+
+    private var probeBody: some View {
         VStack(spacing: 0) {
             HStack {
                 Text(session.mode == .game ? "Wine Linux · \(session.gameTitle)" : "Wine Linux · Notepad").font(.headline)
@@ -80,7 +107,15 @@ private final class ObeliskDesktopUIView: UIView, UIKeyInput {
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { releaseAllInput(); desktopLayer?.removeFromSuperlayer() }
+        // The WSD layer is shared: SwiftUI can build a new surface before the old one leaves its
+        // window. Detach it only if it is still ours, or the new surface loses it (a detached layer
+        // never shows its drawables, and a game waiting for "shown" stops on its last image).
+        if window == nil {
+            releaseAllInput()
+            if let desktop = desktopLayer, desktop.superlayer === layer { desktop.removeFromSuperlayer() }
+        } else {
+            setNeedsLayout()
+        }
     }
     private var desktopRect: CGRect { GameSurfaceLayout.rect(guest: guest, bounds: bounds, mode: .fit) }
     private func map(_ point: CGPoint) -> CGPoint { GameSurfaceLayout.map(point: point, guest: guest, bounds: bounds, mode: .fit) }
