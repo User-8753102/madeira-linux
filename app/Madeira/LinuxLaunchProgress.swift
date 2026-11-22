@@ -7,7 +7,7 @@ struct LinuxLaunchProgress {
         var key: String { ["preparing","runtime","prefix","arena","program","anti-cheat","window","renderer","frames"][rawValue] }
         var label: String {
             ["Preparing Wine Linux…", "Linux runtime ready", "Linux prefix ready", "JIT arena opened",
-             "Wine launched the program", "Anti-cheat launcher observed", "Game window created",
+             "Wine launched the program", "Anti-cheat launcher observed", "Launcher window created; waiting for game rendering…",
              "Render swapchain created", "First displayed frames confirmed"][rawValue]
         }
     }
@@ -21,6 +21,14 @@ struct LinuxLaunchProgress {
         observed.append(stage)
         if stage.rawValue >= current.rawValue { current = stage }
         return true
+    }
+    /// A native positive presentation of a new 3D buffer ends game loading.
+    /// Launcher/GDI presentations and swapchain creation alone do not.
+    @discardableResult mutating func confirmRenderedFrames(_ count: UInt64) -> Bool {
+        guard count > 0 else { return false }
+        let renderer = mark(.renderer)
+        let frames = mark(.frames)
+        return renderer || frames
     }
     @discardableResult mutating func consume(_ bytes: Data) -> Bool {
         pending.append(bytes)

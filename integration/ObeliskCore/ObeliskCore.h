@@ -55,6 +55,8 @@ MD_OBELISK_API int md_obelisk_input_use_host_state(void);
 MD_OBELISK_API void md_obelisk_input_set_host_state(int slot, int connected, uint16_t buttons, uint8_t lt, uint8_t rt,
                                                     int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 MD_OBELISK_API uint64_t md_obelisk_display_shown_frames(void);
+/* ABI 5: new Neptune overlay content confirmed on screen (not launcher GDI). */
+MD_OBELISK_API uint64_t md_obelisk_display_rendered_frames(void);
 MD_OBELISK_API unsigned md_obelisk_display_copy_frame_times(double *, unsigned, unsigned, double *);
 MD_OBELISK_API void md_obelisk_display_pointer(double x, double y, uint32_t flags, uint32_t data);
 

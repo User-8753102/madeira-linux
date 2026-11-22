@@ -7,7 +7,7 @@
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 
-uint32_t md_obelisk_abi_version(void) { return 4; }
+uint32_t md_obelisk_abi_version(void) { return 5; }
 
 const char *md_obelisk_arena_open(void *rx, size_t size, char *details, size_t capacity) {
     if (!rx || !size || !details || !capacity) return "Invalid JIT arena arguments";

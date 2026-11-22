@@ -3,8 +3,7 @@ import SwiftUI
 import Darwin
 import QuartzCore
 
-/// Offline Linux command and graphical Notepad probes. Store handoffs, library
-/// game launches, touch-control layouts and the native HUD are not connected yet.
+/// Linux probes and library game sessions hosted in the native Madeira interface.
 final class ObeliskLinuxSession: ObservableObject {
     enum Mode: String { case diagnostic, notepad, game }
     static let shared = ObeliskLinuxSession()
@@ -28,8 +27,10 @@ final class ObeliskLinuxSession: ObservableObject {
     @Published private(set) var gameTitle = ""
     var isGameSession: Bool { mode == .game && requiresRestart }
     var shownFrames: UInt64 { core?.shownFrames() ?? 0 }
+    var gameFrames: UInt64 { core?.renderedFrames() ?? 0 }
+    var gameReady: Bool { gameFrames > 0 }
     static func sessionShownFrames() -> UInt64 {
-        shared.isGameSession ? shared.shownFrames : madeira_shown_frame_count()
+        shared.isGameSession ? shared.gameFrames : madeira_shown_frame_count()
     }
     private var linuxPointer = CGPoint.zero
     private var linuxKeys = Set<Int32>()
@@ -50,14 +51,19 @@ final class ObeliskLinuxSession: ObservableObject {
     }
     private func publishLoadingStage() {
         status = loadingProgress.current.label
-        if LibraryModel.shared.activeEntry?.runsOnWineLinux == true {
+        if LibraryModel.shared.activeEntry?.runsOnWineLinux == true && LibraryModel.shared.launching {
             LibraryModel.shared.sessionMessage = status
         }
         loadingProgress.current.key.withCString { core?.setStage($0) }
         LogStore.shared.log("[obelisk-linux-loading] stage=\(loadingProgress.current.key)")
         writeResult(exitCode: nil, verified: false)
     }
-    func confirmFirstFrame() { if shownFrames > 0 { markLoading(.frames) } }
+    func confirmFirstFrame() {
+        // A GDI launcher (including EAC) is not the game’s rendered surface.
+        if isGameSession {
+            if loadingProgress.confirmRenderedFrames(gameFrames) { publishLoadingStage() }
+        } else if shownFrames > 0 { markLoading(.frames) }
+    }
     private func readLoadingLog() {
         guard let logURL else { return }
         if loadingLog == nil { loadingLog = try? FileHandle(forReadingFrom: logURL) }
@@ -120,6 +126,7 @@ final class ObeliskLinuxSession: ObservableObject {
         let hostMode: HostMode
         let hostState: HostState
         let shownFrames: Count
+        let renderedFrames: Count
         let maxFrame: Count
         let frameTimes: Frames
         let pointer: Pointer
@@ -136,7 +143,7 @@ final class ObeliskLinuxSession: ObservableObject {
             // Retain the image for the lifetime of the app, including after exit.
             self.handle = handle
             let version = try symbol("md_obelisk_abi_version", Version.self)
-            guard version() == 4 else { throw Failure.message("Unsupported Obelisk core ABI (\(version()), expected 4).") }
+            guard version() == 5 else { throw Failure.message("Unsupported Obelisk core ABI (\(version()), expected 5).") }
             arena = try symbol("md_obelisk_arena_open", Arena.self)
             run = try symbol("md_obelisk_run", Run.self)
             probe = try symbol("md_obelisk_jit_probe", Probe.self)
@@ -159,6 +166,7 @@ final class ObeliskLinuxSession: ObservableObject {
             hostMode = try symbol("md_obelisk_input_use_host_state", HostMode.self)
             hostState = try symbol("md_obelisk_input_set_host_state", HostState.self)
             shownFrames = try symbol("md_obelisk_display_shown_frames", Count.self)
+            renderedFrames = try symbol("md_obelisk_display_rendered_frames", Count.self)
             maxFrame = try symbol("md_obelisk_display_take_max_frame_ns", Count.self)
             frameTimes = try symbol("md_obelisk_display_copy_frame_times", Frames.self)
             pointer = try symbol("md_obelisk_display_pointer", Pointer.self)
@@ -323,7 +331,7 @@ final class ObeliskLinuxSession: ObservableObject {
                                     "wsd_windows_created": windowsCreated, "wsd_presentations": presentations,
                                     "wsd_buffers_attached": buffersAttached,
                                     "status": status, "restart_required": requiresRestart,
-                                    "confirmed_frames": shownFrames, "max_frame_ms": recentMaxFrameMs,
+                                    "confirmed_frames": shownFrames, "rendered_game_frames": gameFrames, "max_frame_ms": recentMaxFrameMs,
                                     "swap_mib": activeSwapMiB,
                                     "ram_budget_mib": 4500,
                                     "loading_stage": loadingProgress.current.key,

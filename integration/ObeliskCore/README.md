@@ -1,7 +1,15 @@
+# Correctifs après essai Rocket League — 22/11
+
+Rocket League démarre selon le retour utilisateur. Le message d’étape ne peut
+plus réapparaître après le chargement. L’audio WSD réactive la session et ses
+unités au retour au premier plan/après interruption, avec compteurs de callbacks,
+trames consommées et buffers non silencieux. Le silence reste à vérifier sur
+iPhone ; ces changements sont compilés mais pas installés pendant l’essai.
+
 # Madeira / Wine Linux — chargement et swap, 22/11
 
-Le chargement lit des marqueurs réels et retire l'écran au premier drawable
-confirmé. L'UI de jeu n'affiche que les libellés fixes, jamais le journal brut.
+Le chargement lit des marqueurs réels et retire l’écran à la première nouvelle
+image 3D Neptune confirmée, après le lanceur GDI/EAC (ABI 5, ADR-0040). L'UI de jeu n'affiche que les libellés fixes, jamais le journal brut.
 Swap dans Réglages > Runtimes : Off/1/2/4/6/8 Gio, défaut 8. La taille choisie
 est figée au lancement ; pour un fichier non nul, il faut sa taille + 4 Gio libres.
 Le budget invité reste 4500 Mio. Off et 8 Gio doivent être comparés sur appareil.

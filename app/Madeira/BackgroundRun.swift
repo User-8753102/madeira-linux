@@ -92,6 +92,11 @@ import UserNotifications
     private func log(_ line: String) { LogStore.shared.log("[bg-run] " + line) }
 
     private var gameRunning: Bool { wine_process_is_running() != 0 }
+    // WSD owns Linux audio; do not deactivate its shared AVAudioSession when
+    // releasing a download hold that was acquired before Linux started.
+    private var linuxGameRunning: Bool {
+        ObeliskLinuxSession.shared.isGameSession && ObeliskLinuxSession.shared.running
+    }
 
     /// Called once at app start.
     func start() {
@@ -337,7 +342,7 @@ import UserNotifications
             try? session.setCategory(.playback, options: MadeiraConfig.flag("MADEIRA_AUDIO_MIX") ? [.mixWithOthers] : [])
             changedCategory = false
         }
-        if activatedSession, !gameRunning {
+        if activatedSession, !gameRunning, !linuxGameRunning {
             try? session.setActive(false, options: [.notifyOthersOnDeactivation])
         }
         activatedSession = false

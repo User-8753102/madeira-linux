@@ -27,3 +27,5 @@ _md_obelisk_input_set_host_state
 _md_obelisk_display_shown_frames
 _md_obelisk_display_copy_frame_times
 _md_obelisk_display_pointer
+
+_md_obelisk_display_rendered_frames

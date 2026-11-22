@@ -23,7 +23,16 @@ assert(progress.current == .renderer)
 progress.consumeLine("[linux-game] stage=game")
 assert(progress.current == .renderer && progress.observed.count == 7)
 assert(!progress.observed.contains(.frames)) // Time/logs alone cannot confirm an image.
-progress.mark(.frames); assert(progress.current == .frames)
+assert(!progress.confirmRenderedFrames(0)) // EAC and renderer creation still wait.
+assert(progress.current == .renderer)
+assert(progress.confirmRenderedFrames(1)); assert(progress.current == .frames)
+assert(!progress.confirmRenderedFrames(10)) // Completion is published once.
+var launcher = LinuxLaunchProgress()
+launcher.consumeLine("[wsd-ios] client 42 : fenêtre 1 800x450 Rocket League")
+assert(launcher.current == .window && !launcher.observed.contains(.frames))
+assert(!launcher.confirmRenderedFrames(0))
+assert(launcher.confirmRenderedFrames(1)) // Native confirmation also works without a log marker.
+assert(launcher.observed == [.window,.renderer,.frames])
 var privateLog = LinuxLaunchProgress()
 let privateLine = "AUTH_" + "PASSWORD=synthetic neptune: guest swapchain: created\n"
 assert(!privateLog.consume(Data(privateLine.utf8)))

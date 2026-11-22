@@ -1986,7 +1986,7 @@ final class LibraryModel: ObservableObject {
     private func poll() {
         if activeEntry?.runsOnWineLinux == true {
             let linux = ObeliskLinuxSession.shared
-            if launching && linux.shownFrames > 0 {
+            if launching && linux.gameReady {
                 linux.confirmFirstFrame()
                 showGameView(reason: "linux-confirmed-present")
                 sessionMessage = ""

@@ -48,3 +48,5 @@ unsigned md_obelisk_display_copy_frame_times(double *ms, unsigned capacity, unsi
 void md_obelisk_display_pointer(double x, double y, uint32_t flags, uint32_t data) {
     if (pthread_main_np() && isfinite(x) && isfinite(y)) wsd_ios_pointer(x, y, flags, data);
 }
+
+uint64_t md_obelisk_display_rendered_frames(void) { return wsd_ios_rendered_frame_count(); }
