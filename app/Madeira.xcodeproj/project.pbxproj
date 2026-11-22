@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A100F003 /* ObeliskLinuxDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F003 /* ObeliskLinuxDisplay.swift */; };
+		A100F001 /* ObeliskLinux.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F001 /* ObeliskLinux.swift */; };
 		A1000E07 /* EpicCloudSaves.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000E07 /* EpicCloudSaves.swift */; };
 		A1000E06 /* EpicCloud.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000E06 /* EpicCloud.swift */; };
 		A1000520 /* MadeiraDock.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000520 /* MadeiraDock.swift */; };
@@ -317,6 +319,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A200F003 /* ObeliskLinuxDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObeliskLinuxDisplay.swift; sourceTree = "<group>"; };
+		A200F001 /* ObeliskLinux.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObeliskLinux.swift; sourceTree = "<group>"; };
 		A2000E07 /* EpicCloudSaves.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SwiftEpic/EpicCloudSaves.swift"; sourceTree = "<group>"; };
 		A2000E06 /* EpicCloud.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EpicCloud.swift"; sourceTree = "<group>"; };
 		A2000520 /* MadeiraDock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MadeiraDock.swift"; sourceTree = "<group>"; };
@@ -735,6 +739,8 @@
 				A2000713 /* CabinetReader.c */,
 				A2000714 /* CabinetReader.h */,
 				A20007A1 /* SettingsPages.swift */,
+				A200F001 /* ObeliskLinux.swift */,
+				A200F003 /* ObeliskLinuxDisplay.swift */,
 				A2000602 /* SteamDownloadBackground.swift */,
 				A2F00C0A /* DesktopKeys.swift */,
 				A2008B01 /* BackgroundRun.swift */,
@@ -1010,6 +1016,7 @@
 				A3000001 /* Frameworks */,
 				A3000003 /* Resources */,
 				A30000E2 /* Bundle Wine Mono */,
+				A300F001 /* Bundle optional Obelisk core */,
 				B3000003 /* Embed JIT Helper */,
 				B3000007 /* Embed StikJIT */,
 				A30000D1 /* Sign bundled dylibs */,
@@ -1132,6 +1139,19 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		A300F001 /* Bundle optional Obelisk core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ();
+			outputPaths = ();
+			name = "Bundle optional Obelisk core";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nbash \"$SRCROOT/../tools/obelisk/bundle-core.sh\"\n";
+		};
+
 		A30000D1 /* Sign bundled dylibs */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1240,6 +1260,8 @@
 				A1000712 /* VCRedist.swift in Sources */,
 				A1000713 /* CabinetReader.c in Sources */,
 				A10007A1 /* SettingsPages.swift in Sources */,
+				A100F001 /* ObeliskLinux.swift in Sources */,
+				A100F003 /* ObeliskLinuxDisplay.swift in Sources */,
 				A1000602 /* SteamDownloadBackground.swift in Sources */,
 				A1F00C0A /* DesktopKeys.swift in Sources */,
 				A1008B01 /* BackgroundRun.swift in Sources */,

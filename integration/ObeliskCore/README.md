@@ -1,0 +1,132 @@
+# Obelisk core packaging experiment
+
+This target packages an existing Obelisk iOS Engine/FEXDarwin/LKD build into a
+framework. It is an experimental Linux diagnostic route, not a playable game backend. The initial
+local probe uses the matching `obelisk-hello` sources and `obelisk-hello-src/build`
+archives from November 7. The newer arena/runtime work must be migrated and
+validated separately before game testing.
+
+Madeira and Obelisk contain different FEX builds. The local symbol comparison
+found 2,240 common strong global symbols; force-loading their static archives
+together failed. The framework hides its implementation and exports only the
+C API listed in `exports.txt`. Crash reporting retains one explicit
+host import, `__mh_execute_header`, which the app must export.
+
+## Build
+
+Use a matching source/build pair; the archives must target iOS arm64, not macOS.
+
+```sh
+cmake -S integration/ObeliskCore -B .local/obelisk/core-ios -G Ninja \
+  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOBELISK_IOS_DIR=/absolute/path/obelisk-hello/ios \
+  -DOBELISK_BUILD_DIR=/absolute/path/obelisk-hello-src/build \
+  -DOBELISK_VOILE_DIR=/absolute/path/obelisk-hello-src/voile \
+  -DOBELISK_DISPLAY_DIR=/absolute/path/obelisk-jit-arena-2026-11-15/App \
+  -DOBELISK_WSD_PROTOCOL_DIR=/absolute/path/obelisk-hello-src/voile/wsd
+cmake --build .local/obelisk/core-ios
+xcrun nm -gjU .local/obelisk/core-ios/ObeliskCore.framework/ObeliskCore
+```
+
+`FEX_SRC`, `FEX_BUILD`, `OBELISK_FEXDARWIN_LIB` and `OBELISK_LKD_LIB` can override
+the defaults derived from `OBELISK_BUILD_DIR`.
+
+### Current inputs (22 Nov 2026)
+
+The framework is now built from the sources behind the playable iPhone milestone of
+16 Nov (`claude/sources-ios-2026-11-17` in the obelisk-ios repository):
+
+| Input | Source |
+|---|---|
+| `Engine.cpp`, `WsdServer.m` (`OBELISK_IOS_DIR`, `OBELISK_DISPLAY_DIR`) | obelisk-ios `ios/ObeliskHello/App` (iPhone app, 17 Nov), not the Mac bench copy |
+| `CodeArena.c` | obelisk-ios `ios/FexHello/App` (16 Nov iPhone version) |
+| `FEX_SRC`, `FEX_BUILD` | patched FEX and its iOS build of 16 Nov 16:54 |
+| `OBELISK_FEXDARWIN_LIB` | `libfexdarwin_ios.a` of 16 Nov 16:54 |
+| `OBELISK_LKD_LIB` | iOS `liblkd.a` of 15 Nov 19:07 (RAM budget ADR-0026, FS cache ADR-0027) |
+
+The LKD archive linked by the 16 Nov app (`/tmp/obelisk-rambudget2`) no longer exists.
+The one used here lacks `lkd_set_ram_budget_mb` (in-game menu budget). The engine does
+not call it, but a Rocket League route will need LKD rebuilt from
+`voile-patches/sources-2026-11-16/`.
+
+The previous build (21 Nov) mixed `Engine.cpp` from 7-8 Nov, FEX/fexdarwin/LKD archives
+from 7 Nov, and the WSD server from the Mac bench (`obelisk-jit-arena-2026-11-15/App`).
+
+The symbol output must match `exports.txt` (order aside). The display/input additions
+use ABI version 2; FEX, LKD and WSD implementation symbols remain private.
+
+## Device probe
+
+The local app test links the framework using `-Wl,-needed_framework,ObeliskCore`,
+embeds it in the app's Frameworks directory and signs the framework and app with
+the same development identity. A mandatory dylib load plus a surviving app
+process checks load-time coexistence. Xcode's Debug configuration can put the
+load command in `Madeira.debug.dylib` rather than the small main executable.
+
+The initial coexistence test does **not** call `md_obelisk_run` or initialize Linux/FEX. It does not
+validate execution, signal handling, JIT pool sharing, restart behavior, accounts,
+rendering, touch controls or HUD telemetry for Linux. Madeira's UI and launch
+route remain on Wine iOS.
+
+## Offline Linux execution route
+
+`ObeliskLinux.swift` adds a separate diagnostic in Settings > Runtimes when both
+the framework and guest assets are present. It opens a 256 MiB JIT arena through
+Madeira's StikJIT allocator, detaches the debugger as ObeliskHello does, verifies
+a small JIT function returns 42, and invokes the C ABI.
+The guest command runs `wine --version` followed by `wine cmd /c ver`. Success
+requires status zero plus both expected output markers, not just a launch.
+
+Stage an existing iOS guest directory with `tools/obelisk/stage-guest.py --source
+/absolute/path/to/guestfiles` (Python 3.9+). Opt into bundling with the Xcode build
+settings `MADEIRA_OBELISK_CORE_FRAMEWORK` (the built framework directory) and
+`MADEIRA_OBELISK_GUESTFILES` (the staged `app/Madeira/obelisk-guestfiles` directory).
+The optional bundle phase copies and signs the framework; ordinary Madeira
+builds need neither input and do not offer this diagnostic.
+
+The rootfs and persistent Linux home/prefix live in Application Support under
+`ObeliskLinux`. The Linux home and, for graphical sessions, a private WSD socket
+directory are mounted into the guest. Native Wine's
+prefix, account files and installed games are not mounted. Logs go to
+Documents/logs; Documents/obelisk-linux-result.json records the verified result.
+Starting this test locks out native Wine launches for the rest of the process,
+including after an error. Restart the app before switching backends.
+
+## Graphical Notepad probe
+
+Settings > Runtimes > Notepad · Wine Linux starts the WSD server on the main
+thread, mounts it at `/run/obelisk`, and runs the Linux Wine distribution's
+Notepad. `ObeliskLinuxDisplay.swift` hosts the server's CAMetalLayer using
+Madeira's GameSurfaceLayout aspect-fit mapping. Direct touch becomes a mouse
+press/drag/release; a two-finger pan becomes scrolling. The Keyboard button
+shows a basic ASCII software keyboard. UIKit physical-key transitions use the
+Obelisk Mac-keycode map. Holds are released on backgrounding or dismissal.
+
+The server and composition shader currently come from the November 15 arena
+checkout; its protocol headers come from `obelisk-hello-src/voile/wsd`, as in
+that checkout's own link recipe. These source paths are explicit CMake inputs.
+The existing offscreen `mac/wsd-compose-test.m` validates the actual shared
+composition shader's four corners and outside pixels on macOS. It is not a
+replacement for device interaction testing.
+
+The screen labels WSD's cumulative window, presentation and buffer counts.
+These are **not FPS** and do not yet drive Madeira's native HUD. Back dismisses
+the surface without killing the Linux session; Show Linux desktop reopens it.
+Close Notepad to end the guest command, and restart before starting any other
+session. Game launching, store handoffs, the touch-control editor, controller
+integration and full HUD telemetry remain unconnected for Linux.
+
+## Before enabling Linux launches
+
+- Use and record the intended current Obelisk source/build revisions.
+- Prepare a separate Linux rootfs and Wine prefix, with explicit game mounts.
+- Initialize only one backend per process; require app restart after a session.
+- Audit the engine's process-wide environment, signal handlers and stdout/stderr
+  redirection before starting it in Madeira.
+- Route store preparation through the app's existing account stores; validate
+  Steam handoff paths, Epic launch arguments, EA licenses/services and GOG setup
+  against the Linux namespace. Do not copy credentials into prefixes or logs.
+- Add display, input and telemetry adapters before advertising those features.
+  Linux WSD counters are not interchangeable with Madeira's visible-frame counter.

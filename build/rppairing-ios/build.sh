@@ -23,7 +23,9 @@ fi
 
 cd "$BUILD_DIR"
 rustup target add "$TARGET"
-cargo build --release --locked --target "$TARGET"
+# Use the same Rust toolchain rustup installed the iOS standard library for.
+# Homebrew's cargo/rustc may otherwise take precedence in PATH.
+RUSTC="$(rustup which rustc)" "$(rustup which cargo)" build --release --locked --target "$TARGET"
 cp "target/$TARGET/release/libmadeira_rppairing.a" "$REPO_ROOT/app/Madeira/libmadeira_rppairing.a"
 echo "-> app/Madeira/libmadeira_rppairing.a"
 mkdir -p "$REPO_ROOT/app/Madeira/legal"

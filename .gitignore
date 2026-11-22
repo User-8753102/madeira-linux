@@ -226,3 +226,8 @@ __pycache__/
 
 # Verified runtime component caches
 .runtime-cache/
+
+# Local Obelisk integration probes (no accounts or game files)
+.local/
+app/Madeira/obelisk-guestfiles/
+app/Madeira/obelisk-guestfiles.stage/
