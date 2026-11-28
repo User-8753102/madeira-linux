@@ -317,6 +317,9 @@ enum StikJITHelper {
 
     /// Allocate a JIT memory pool via BRK #0xf00d WITHOUT detaching the debugger.
     /// The debugger stays attached so Wine can use BRK to prepare PE code pages.
+    /// Set by Wine Linux before its pool request: its arena needs one region.
+    static var contiguousOnly = false
+
     static func allocatePool(poolSize requestedPoolSize: Int = 128 * 1024 * 1024) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
         var poolSize = requestedPoolSize      // ml1036: may shrink to fit, see the hole census below
         poolFailure = nil
@@ -564,8 +567,10 @@ enum StikJITHelper {
         // next allocation of this size is the debugger's.
         var plugs: [(vm_address_t, vm_size_t)] = []
         // madeira-bcd split pool switch (see SPLIT POOL below); the census reads it too.
-        let splitSet = (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "")
+        // Wine Linux (ObeliskLinux.swift) maps the pool as one arena: never split it.
+        let splitSet = contiguousOnly ? "0" : (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if contiguousOnly { LogStore.shared.log("[pool-split] Wine Linux session: one contiguous region, no split") }
         // [pool-split-auto] Test 18 reports: ~90 of 120 shrunk pools came from games with no
         // pool-split line; with it the same phones got 864-880MB (single run above the
         // window is only 560-631MB, the main thread's stack sits in it). Unset now means

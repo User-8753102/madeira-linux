@@ -224,6 +224,7 @@ final class ObeliskLinuxSession: ObservableObject {
                 }
                 // Match ObeliskHello: prepare the region, open the arena, then
                 // detach before entering FEX/Linux. Do not start Wine iOS here.
+                StikJITHelper.contiguousOnly = true
                 guard let pool = StikJITHelper.allocatePool(poolSize: 256 * 1024 * 1024) else {
                     throw Failure.message(StikJITHelper.poolFailure ?? "Linux JIT pool allocation failed.")
                 }
@@ -803,6 +804,8 @@ extension ObeliskLinuxSession {
                 setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path):ro;/run/obelisk=\(socketDirectory)", 1)
                 Self.applyGameEnvironment()
                 setenv("FEXDARWIN_TRACE", "0", 1)
+
+                StikJITHelper.contiguousOnly = true
 
                 guard let pool = StikJITHelper.allocatePool(poolSize: game.arenaMB << 20) else {
                     throw Failure.message(StikJITHelper.poolFailure ?? "Linux JIT pool allocation failed.")
