@@ -501,6 +501,7 @@ struct EpicEntrySection: View {
                      ? "Wine Linux (experimental) runs the game in a Linux environment with Easy Anti-Cheat, from its own Linux prefix. Madeira has to restart before switching engines."
                      : "Wine iOS is Madeira's own engine.")
                     .font(.caption).foregroundStyle(.secondary)
+                if entry.runsOnWineLinux { LinuxPrefixResetRow(key: app) }
             }
             if LibraryEntry.epicAntiCheatOffProgram[app] != nil, !entry.runsOnWineLinux {
                 let noEAC = Binding(get: { entry.epicAntiCheatOff != false }, set: { entry.epicAntiCheatOff = $0 ? nil : false })

@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A100F006 /* LinuxSwap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F006 /* LinuxSwap.swift */; };
+		A100F0F1 /* LinuxRuntimeInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F0F1 /* LinuxRuntimeInstaller.swift */; };
 		A100F005 /* LinuxLaunchProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F005 /* LinuxLaunchProgress.swift */; };
 		A100F004 /* SessionInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F004 /* SessionInput.swift */; };
 		A100F003 /* ObeliskLinuxDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200F003 /* ObeliskLinuxDisplay.swift */; };
@@ -323,6 +324,7 @@
 
 /* Begin PBXFileReference section */
 		A200F006 /* LinuxSwap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinuxSwap.swift; sourceTree = "<group>"; };
+		A200F0F1 /* LinuxRuntimeInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinuxRuntimeInstaller.swift; sourceTree = "<group>"; };
 		A200F005 /* LinuxLaunchProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinuxLaunchProgress.swift; sourceTree = "<group>"; };
 		A200F004 /* SessionInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionInput.swift; sourceTree = "<group>"; };
 		A200F003 /* ObeliskLinuxDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObeliskLinuxDisplay.swift; sourceTree = "<group>"; };
@@ -747,6 +749,7 @@
 				A20007A1 /* SettingsPages.swift */,
 				A200F001 /* ObeliskLinux.swift */,
 				A200F006 /* LinuxSwap.swift */,
+				A200F0F1 /* LinuxRuntimeInstaller.swift */,
 				A200F005 /* LinuxLaunchProgress.swift */,
 				A200F004 /* SessionInput.swift */,
 				A200F003 /* ObeliskLinuxDisplay.swift */,
@@ -1271,6 +1274,7 @@
 				A10007A1 /* SettingsPages.swift in Sources */,
 				A100F001 /* ObeliskLinux.swift in Sources */,
 				A100F006 /* LinuxSwap.swift in Sources */,
+				A100F0F1 /* LinuxRuntimeInstaller.swift in Sources */,
 				A100F005 /* LinuxLaunchProgress.swift in Sources */,
 				A100F004 /* SessionInput.swift in Sources */,
 				A100F003 /* ObeliskLinuxDisplay.swift in Sources */,
