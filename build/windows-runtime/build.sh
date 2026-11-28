@@ -21,6 +21,10 @@ DEST="$R/app/Madeira/vulkan/arm64ec-windows" \
 
 # This repository's DXMT changes (build/dxmt-patches/README.md) go into these DLLs too.
 bash "$R/build/dxmt-patches/apply.sh"
+# winemetal links dbghelp (0.2.180): without Wine's import library, meson takes llvm-mingw's,
+# which pulls libmingwex's chpe.o and its __icall_helper_arm64ec next to winecrt0's.
+make -C "$R/wine/build-arm64ec" -j"$JOBS" dlls/dbghelp/arm64ec-windows/libdbghelp.a
+make -C "$R/wine/build-macos" -j"$JOBS" dlls/dbghelp/aarch64-windows/libdbghelp.a
 for arch in arm64ec aarch64; do
     W="$R/wine/build-arm64ec"
     [ "$arch" != aarch64 ] || W="$R/wine/build-macos"
