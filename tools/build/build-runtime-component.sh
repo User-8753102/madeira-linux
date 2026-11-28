@@ -38,8 +38,7 @@ esac
 case "${1:-}" in
   dock) bash "$ROOT/build/madeira-dock/build.sh" --check ;;
   windows) bash "$ROOT/build/windows-runtime/build.sh" ;;
-  moltenvk) bash "$HOME/madeira-shims/moltenvk-from-release.sh" ;;
-  zink|kosmickrisp) bash "$ROOT/tools/build/prepare-graphics.sh" "$1" ;;
+  moltenvk|zink|kosmickrisp) bash "$ROOT/tools/build/prepare-graphics.sh" "$1" ;;
   mesa-d3d12) bash "$ROOT/build/mesa-d3d12/build.sh" ;;
   vulkan-pe)
     bash "$ROOT/build/dxvk/build.sh"
