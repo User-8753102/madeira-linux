@@ -26,6 +26,8 @@ final class ShortcutRouter: ObservableObject {
 
     /// A Windows path waiting for the library to launch it.
     @Published var pendingExe: String?
+    /// (ipad-test-hooks) A Steam app id waiting for the library (madeira://launch?steam=<appid>).
+    @Published var pendingSteam: Int?
 
     static func link(for windowsPath: String) -> String {
         var c = URLComponents()
@@ -44,6 +46,129 @@ final class ShortcutRouter: ObservableObject {
     }
 }
 
+// MARK: - iPad test hooks
+
+/// (ipad-test-hooks) Two hooks so the PC can keep the iPad test sweep going without touching the screen
+/// (Touch ID prompts, a dropped WebDriverAgent). Only the iPad test build runs them: the build thread
+/// restamps one binary for iPhone, iPad and public, so everyone ships this code but it returns at once
+/// unless the bundle id is the iPad test id AND env.MADEIRA_IPAD_TEST_HOOKS = 1 in madeira.cfg (off by default).
+///  1. madeira://launch?steam=<appid> starts that library game like Play (after JIT).
+///  2. The game's own log files (the same ones Get Help shares: GameOwnLogs, LogsView.swift), including games on an
+///     external drive, are copied to Documents/test-hooks/own-logs/<program>/ where the PC reads them over AFC
+///     (house_arrest, UIFileSharingEnabled). Done at every app start for the last game played, and on
+///     madeira://export-logs[?steam=<appid>]. Documents/test-hooks/own-logs/<program>/done.txt is written last.
+/// Nothing leaves the device. The files are copies; the originals are untouched.
+enum IPadTestHooks {
+    static let iPadBundleID = ""   // the iPad test build sets its own bundle id privately
+    static var enabled: Bool {
+        Bundle.main.bundleIdentifier == iPadBundleID && MadeiraConfig.flag("MADEIRA_IPAD_TEST_HOOKS", fallback: false)
+    }
+    static let maxFiles = 20
+    static let perFileCap: UInt64 = 2 * 1024 * 1024
+
+    /// true when the link is one of ours (so no other handler sees it), whether or not the hooks are on.
+    static func handle(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "madeira", let host = url.host?.lowercased(),
+              host == "launch" || host == "export-logs" else { return false }
+        guard enabled else {
+            LogStore.shared.log("[ipad-hooks] \(host) ignored: not the iPad test build, or env.MADEIRA_IPAD_TEST_HOOKS is off")
+            return true
+        }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let app = items?.first(where: { $0.name == "steam" })?.value.flatMap { Int($0) }
+        if host == "launch" {
+            guard let app, app > 0, app <= Int(UInt32.max) else {
+                LogStore.shared.log("[ipad-hooks] launch needs steam=<appid>", level: .error); return true
+            }
+            LogStore.shared.log("[ipad-hooks] launch asked for Steam app \(app)")
+            ShortcutRouter.shared.pendingSteam = app
+        } else {
+            export(steam: app)
+        }
+        return true
+    }
+
+    /// At app start: the last game's logs, after the external drives mounted.
+    static func exportAtStart() {
+        guard enabled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { export(steam: nil) }
+    }
+
+    private static func export(steam: Int?) {
+        let entry = steam.flatMap { app in LibraryModel.shared.entries.first { $0.steamAppID == app } }
+        guard steam == nil || entry != nil else {
+            LogStore.shared.log("[ipad-hooks] export: Steam app \(steam ?? 0) is not in the library", level: .error); return
+        }
+        let game = GameOwnLogs.game(for: entry)   // main thread
+        DispatchQueue.global(qos: .utility).async { run(game) }
+    }
+
+    private static func run(_ game: GameOwnLogs.Game?) {
+        let fm = FileManager.default
+        guard let game, let exe = LibraryEntry.hostURL(ofWindowsPath: game.windowsPath), let docs = LogFiles.documents else {
+            LogStore.shared.log("[ipad-hooks] export: no game to export logs for"); return
+        }
+        let driveURL = LibraryEntry.hostDrive.resolvingSymlinksInPath()
+        let drive = driveURL.path.hasSuffix("/") ? driveURL.path : driveURL.path + "/"
+        let notDrive = "/\u{0}/"   // walk() then shows the file name only (a game on an external drive is outside drive_c)
+        var found: [GameOwnLogs.Found] = []
+        var folder = GetHelpUpload.listFolder(of: exe, ownFolder: true).resolvingSymlinksInPath()
+        if folder.lastPathComponent.lowercased().hasPrefix("win"), folder.deletingLastPathComponent().lastPathComponent.lowercased() == "binaries" {
+            folder = folder.deletingLastPathComponent().deletingLastPathComponent()
+        }
+        var walked = Set<String>()
+        // The game's own folder (skipped when it is a shared one such as Program Files), a day back.
+        let rel = GameOwnLogs.relative(folder.path, drive: drive)
+        if rel == nil || !GameOwnLogs.sharedFolders.contains(rel!) {
+            var budget = GameOwnLogs.gameVisits
+            walked.insert(folder.path)
+            GameOwnLogs.walk(folder, depth: 4, since: Date().addingTimeInterval(-24 * 3600), drive: rel == nil ? notDrive : drive, budget: &budget, into: &found)
+        }
+        // Steam's logs and the Windows user folders: what this game's last run wrote.
+        let since = (GameOwnLogs.lastLaunch(in: docs, exe: game.exe) ?? Date().addingTimeInterval(-3600)).addingTimeInterval(-120)
+        var roots: [(URL, Int)] = [(driveURL.appendingPathComponent("Program Files (x86)/Steam/logs", isDirectory: true), 1)]
+        let users = driveURL.appendingPathComponent("users", isDirectory: true)
+        for user in (try? fm.contentsOfDirectory(atPath: users.path)) ?? [] {
+            let home = users.appendingPathComponent(user, isDirectory: true)
+            for (sub, depth) in [("AppData/Local", 5), ("AppData/LocalLow", 5), ("AppData/Roaming", 5), ("Documents", 4), ("Saved Games", 4)] {
+                roots.append((home.appendingPathComponent(sub, isDirectory: true), depth))
+            }
+        }
+        var budget = GameOwnLogs.otherVisits
+        for (root, depth) in roots {
+            let real = root.resolvingSymlinksInPath()
+            guard fm.fileExists(atPath: real.path), !walked.contains(where: { real.path == $0 || real.path.hasPrefix($0 + "/") }) else { continue }
+            walked.insert(real.path)
+            GameOwnLogs.walk(real, depth: depth, since: since, drive: GameOwnLogs.relative(real.path, drive: drive) == nil ? notDrive : drive, budget: &budget, into: &found)
+        }
+        var seen = Set<String>()
+        let files = found.sorted { $0.modified > $1.modified }
+            .filter { seen.insert($0.url.resolvingSymlinksInPath().path).inserted }.prefix(maxFiles)
+        let program = String((game.exe ?? "game").map { "/\\:*?\"<>|".contains($0) ? "_" : $0 })
+        let dest = docs.appendingPathComponent("test-hooks/own-logs/\(program)", isDirectory: true)
+        try? fm.removeItem(at: dest)   // this game's previous export only
+        do { try fm.createDirectory(at: dest, withIntermediateDirectories: true) } catch {
+            LogStore.shared.log("[ipad-hooks] export: cannot create \(dest.path): \(error.localizedDescription)", level: .error); return
+        }
+        let stamp = ISO8601DateFormatter()
+        var index = "game: \(game.windowsPath)\nexported: \(stamp.string(from: Date()))\nfiles: \(files.count)\n"
+        for (i, f) in files.enumerated() {
+            let name = String(format: "%02d-%@", i + 1, f.url.lastPathComponent)
+            let out = dest.appendingPathComponent(name)
+            guard let h = try? FileHandle(forReadingFrom: f.url) else { index += "\(name)\tUNREADABLE\t\(f.url.path)\n"; continue }
+            defer { try? h.close() }
+            let from = f.size > perFileCap ? f.size - perFileCap : 0
+            try? h.seek(toOffset: from)
+            let data = (try? h.readToEnd()) ?? Data()
+            try? data.write(to: out)
+            index += "\(name)\t\(f.size) bytes\(from > 0 ? " (newest \(perFileCap / 1024) KB)" : "")\t\(stamp.string(from: f.modified))\t\(f.url.path)\n"
+        }
+        try? index.write(to: dest.appendingPathComponent("index.txt"), atomically: true, encoding: .utf8)
+        try? stamp.string(from: Date()).write(to: dest.appendingPathComponent("done.txt"), atomically: true, encoding: .utf8)
+        LogStore.shared.log("[ipad-hooks] export: \(files.count) file(s) for \(program) in Documents/test-hooks/own-logs/\(program)")
+    }
+}
+
 /// The Steam game a game in the last Dock session asked to start (LibraryModel.steamRunRequest).
 /// The next app run starts it once, if that run begins within 30 minutes.
 enum NextSteamApp {
@@ -59,6 +184,25 @@ enum NextSteamApp {
         let age = Date().timeIntervalSince1970 - at
         guard age >= 0, age < 30 * 60 else { return nil }
         return app
+    }
+}
+
+/// The library game whose Play was held because a session already ran in that app run
+/// (LibraryModel.holdForRestart). The Restart Madeira alert's Close Madeira keeps it, and the
+/// next app run starts it once, if that run begins within 30 minutes.
+enum NextLibraryGame {
+    private static let key = "madeira.nextLibraryGame"
+    static func set(_ id: UUID) {
+        UserDefaults.standard.set(["id": id.uuidString, "at": Date().timeIntervalSince1970], forKey: key)
+    }
+    static func take() -> UUID? {
+        guard let saved = UserDefaults.standard.dictionary(forKey: key) else { return nil }
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let text = saved["id"] as? String, let id = UUID(uuidString: text),
+              let at = saved["at"] as? Double else { return nil }
+        let age = Date().timeIntervalSince1970 - at
+        guard age >= 0, age < 30 * 60 else { return nil }
+        return id
     }
 }
 
@@ -323,36 +467,41 @@ struct SavesSection: View {
     @State private var importing = false
     @State private var pendingRestore: URL?
 
+    private func backUp() {
+        busy = true
+        message = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Swift.Result { try SaveBackup.backup() }
+            DispatchQueue.main.async {
+                busy = false
+                switch r {
+                case .success(let b):
+                    message = "\(b.files) files, \(ByteCountFormatter.string(fromByteCount: Int64(b.bytes), countStyle: .file))"
+                        + (b.leftOut > 0 ? "; \(b.leftOut) very large files left out" : "")
+                    shareURL = b.url
+                case .failure(let e):
+                    message = e.localizedDescription
+                }
+            }
+        }
+    }
+
     var body: some View {
         Section {
-            Button {
-                busy = true
-                message = nil
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let r = Swift.Result { try SaveBackup.backup() }
-                    DispatchQueue.main.async {
-                        busy = false
-                        switch r {
-                        case .success(let b):
-                            message = "\(b.files) files, \(ByteCountFormatter.string(fromByteCount: Int64(b.bytes), countStyle: .file))"
-                                + (b.leftOut > 0 ? "; \(b.leftOut) very large files left out" : "")
-                            shareURL = b.url
-                        case .failure(let e):
-                            message = e.localizedDescription
-                        }
-                    }
-                }
-            } label: {
+            Button(action: backUp) {
                 HStack {
                     Label("Back up saves", systemImage: "externaldrive.badge.icloud")
                     if busy { Spacer(); ProgressView() }
                 }
             }
             .disabled(busy)
+            .padRow("saves-backup", when: !busy, press: { backUp() })
             Button { importing = true } label: {
                 Label("Restore saves from a backup…", systemImage: "arrow.uturn.backward.circle")
             }
             .disabled(busy)
+            .padRow("saves-restore", when: !busy) { importing = true }
+
             if let m = message { Text(m).font(.caption).foregroundStyle(.secondary) }
         } header: {
             Text("Saves")

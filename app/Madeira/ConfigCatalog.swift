@@ -68,11 +68,19 @@ struct AllSettingsView: View {
         })
     }
 
+    private func addEntry() {
+        let k = newKey.trimmingCharacters(in: .whitespaces)
+        guard !k.isEmpty, !k.contains("="), !k.hasPrefix("#") else { return }
+        binding(k).wrappedValue = newValue
+        newKey = ""; newValue = ""
+    }
+
     var body: some View {
         NavigationStack {
             List {
+
                 Section {
-                    Text("Every other option Madeira reads from madeira.cfg. JIT pool, video memory, the swap tier, the sync engine and eco mode are in Settings › Memory & sync; the Direct3D 9/12 routes, the Vulkan driver and windowed mode in Settings › Graphics. Most options are read when Madeira starts, so close it from the app switcher after a change. Default leaves the option out of the file. Swipe left on a row to reset it.")
+                    Text("Every other option Madeira reads from madeira.cfg. JIT pool, video memory, the swap tier, the sync engine and eco mode are in Settings › Memory & sync; the Direct3D 9/12 routes, the Vulkan driver and windowed mode in Settings › Display and Graphics. Most options are read when Madeira starts, so close it from the app switcher after a change. Default leaves the option out of the file. Swipe left on a row to reset it.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if changed {
                         Text("Restart Madeira (close it from the app switcher) for changes to apply.").font(.footnote).foregroundStyle(.orange)
@@ -104,17 +112,15 @@ struct AllSettingsView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
                     TextField("value", text: $newValue)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
-                    Button("Add to madeira.cfg") {
-                        let k = newKey.trimmingCharacters(in: .whitespaces)
-                        guard !k.isEmpty, !k.contains("="), !k.hasPrefix("#") else { return }
-                        binding(k).wrappedValue = newValue
-                        newKey = ""; newValue = ""
-                    }
+                    Button("Add to madeira.cfg", action: addEntry)
                     .disabled(newKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .padRow("cfg-add", when: !newKey.trimmingCharacters(in: .whitespaces).isEmpty, press: { addEntry() })
                 } header: { Text("Add an entry") } footer: {
                     Text("For anything not listed, such as env.FEX_TSOENABLED = 1.")
                 }
             }
+            // The list follows the controller's highlight (settings-pad-rows).
+            .modifier(PadSettingsForm())
             .searchable(text: $search, prompt: "Search options")
             .navigationTitle("All settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -152,17 +158,19 @@ struct ConfigOptionRow: View {
     @ViewBuilder private var control: some View {
         switch option.kind {
         case .bool:
-            Picker(option.displayTitle, selection: Binding(get: { value ?? "" }, set: { value = $0.isEmpty ? nil : $0 })) {
+            Picker(option.displayTitle, selection: selection) {
                 Text("Default").tag("")
                 Text("On").tag("1")
                 Text("Off").tag("0")
                 if let v = value, !["1", "0"].contains(v) { Text(v).tag(v) }
             }
+            .padPicker("cfg-\(option.key)", selection, ["", "1", "0"])
         case .choice:
-            Picker(option.displayTitle, selection: Binding(get: { value ?? "" }, set: { value = $0.isEmpty ? nil : $0 })) {
+            Picker(option.displayTitle, selection: selection) {
                 ForEach(option.choices, id: \.self) { Text($0.label).tag($0.value) }
                 if let v = value, !option.choices.contains(where: { $0.value == v }) { Text("Custom: \(v)").tag(v) }
             }
+            .padPicker("cfg-\(option.key)", selection, option.choices.map { $0.value })
         case .int, .text:
             HStack {
                 Text(option.displayTitle).lineLimit(2)
@@ -179,52 +187,13 @@ struct ConfigOptionRow: View {
             .onAppear { draft = value ?? "" }
             .onChange(of: value) { _, v in if !editing { draft = v ?? "" } }
             .onChange(of: editing) { _, on in if !on, draft != (value ?? "") { value = draft } }
+            // A puts the cursor in the field, as a tap does (the keyboard comes up).
+            .padRow("cfg-\(option.key)") { editing = true }
         }
     }
-}
 
-/// Settings search: the All settings options that match, editable in place.
-/// The options with a row of their own in Settings › Memory & sync or Settings › Graphics are left out.
-struct SettingsSearchResults: View {
-    let query: String
-    /// Bumped when a Settings sheet closes, so the rows re-read madeira.cfg.
-    var refresh = 0
-    @State private var values: [String: String] = MadeiraConfig.all()
-    private static let limit = 60
-
-    private var hits: [ConfigOption] {
-        ConfigCatalog.generated.filter { o in
-            !RuntimeMemorySyncSettings.featuredKeys.contains(o.key)
-                && [o.key, o.title, o.note, o.category].contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-    }
-    private func binding(_ key: String) -> Binding<String?> {
-        Binding(get: { values[key] }, set: { new in
-            let v = new?.trimmingCharacters(in: .whitespaces)
-            let stored = (v?.isEmpty ?? true) ? nil : v
-            guard stored != values[key] else { return }
-            MadeiraConfig.set(key, stored)
-            values = MadeiraConfig.all()
-            LogStore.shared.log("[settings-search] \(key) = \(stored ?? "(default)")")
-        })
-    }
-
-    var body: some View {
-        let hits = self.hits
-        Section {
-            if hits.isEmpty {
-                Text("No other options match \u{201C}\(query)\u{201D}.").foregroundStyle(.secondary)
-            }
-            ForEach(hits.prefix(Self.limit)) { ConfigOptionRow(option: $0, value: binding($0.key)) }
-        } header: {
-            Text(hits.isEmpty ? "Options" : "Options (\(hits.count))")
-        } footer: {
-            if hits.count > Self.limit {
-                Text("Showing \(Self.limit) of \(hits.count). Refine the search, or open All settings.")
-            } else if !hits.isEmpty {
-                Text("Most options are read when Madeira starts: close it from the app switcher after a change.")
-            }
-        }
-        .onChange(of: refresh) { _, _ in values = MadeiraConfig.all() }
+    /// The picker's choice: "" is Default (the key left out).
+    private var selection: Binding<String> {
+        Binding(get: { value ?? "" }, set: { value = $0.isEmpty ? nil : $0 })
     }
 }

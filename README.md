@@ -1,15 +1,3 @@
-<a href="https://flekstore.com/madeira"><img src="docs/assets/install-flekstore.png" alt="Install from FlekSt0re" height="56"></a>
-
-**Need help installing or setting up JIT? Use FlekStore:** <https://flekstore.com/madeira>
-
-With FlekStore you don't need to refresh every 7 days: it lasts a year.
-
-**First-timer guides:** [Madeira guides](docs/guides/README.md)
-
-**Support me:** [Buy Me a Coffee](https://buymeacoffee.com/camhawk)
-
----
-
 <p align="center">
   <img src="docs/assets/banner.png" alt="Madeira — Bringing PC gaming to your iPhone." width="100%">
 </p>
@@ -17,7 +5,7 @@ With FlekStore you don't need to refresh every 7 days: it lasts a year.
 <p align="center">
   <a href="https://discord.gg/4t5mNjwCn7"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2F4t5mNjwCn7%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2&style=for-the-badge" alt="Join the Madeira Discord"></a>
   &nbsp;&nbsp;&nbsp;
-  <a href="https://github.com/camhoc/Madeira/releases"><img src="https://img.shields.io/github/v/release/camhoc/Madeira?label=Release&style=for-the-badge&color=brightgreen" alt="Latest release"></a>
+  <a href="https://github.com/willfaust/Madeira/releases"><img src="https://img.shields.io/github/v/release/willfaust/Madeira?label=Release&style=for-the-badge&color=brightgreen" alt="Latest release"></a>
   &nbsp;&nbsp;&nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-yellow?style=for-the-badge" alt="License: GPL-3.0-or-later"></a>
 </p>
@@ -78,12 +66,9 @@ Because JIT needs a debugger, Madeira cannot be offered on the App Store.
 
 ## Installing
 
-1. Download the IPA from the
-   [latest release](https://github.com/camhoc/Madeira/releases) and sideload it (step 2).
+1. Download the IPA from the [latest release](https://github.com/willfaust/Madeira/releases).
 2. Sideload it with your own Apple ID using SideStore, AltStore, Sideloadly,
    Plume or a similar tool.
-   **Need help installing or setting up JIT? Use FlekStore:**
-   <https://flekstore.com/madeira>
 3. Open Madeira and enable JIT. Automatic mode uses StikDebug when installed,
    otherwise it guides you through the built-in setup; see
    [JIT setup](docs/JIT.md).
@@ -195,6 +180,7 @@ proposing anything to it.
 - **spitefulowl** ([@spitefulowl](https://github.com/spitefulowl)): Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options
 - **meshoklv** ([@meshoklv](https://github.com/meshoklv)): controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix
 - **TheHadesc** ([@TheHadesc](https://github.com/TheHadesc)): Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard
+- **camhawk** ([@insertfloppy](https://github.com/insertfloppy)): Get Help, an in-app helper that suggests fixes for a player's game problems, Battle.net and mod support, the nightly test builds, and fixes that got many games running
 
 Madeira is built on [Wine](https://www.winehq.org/), [FEX-Emu](https://github.com/FEX-Emu/FEX),
 [DXMT](https://github.com/3Shain/DXMT) by Feifan He (3Shain) with the Direct3D 9

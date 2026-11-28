@@ -209,6 +209,15 @@ enum StikJITHelper {
                                    Int(scLayout2Alias), kr), level: .error)
     }
 
+    /// quiet-false-errors: "[no-footprint] pool applied=false" is written on every player
+    /// run, including runs that played fine (all 18 of 18 RAN Get Help reports, Nov 22), so
+    /// at [ERR] it only filled crash reports (GET-HELP-LOGS-87). It stays in the log as INFO.
+    /// env.MADEIRA_QUIET_FALSE_ERRORS = 0 puts it back to [ERR].
+    static let quietFalseErrors = MadeiraConfig.flag("MADEIRA_QUIET_FALSE_ERRORS")
+    static func noFootprintLevel(_ applied: Bool) -> LogStore.LogEntry.Level {
+        applied ? .success : (quietFalseErrors ? .info : .error)
+    }
+
     // 0 treats JIT as ready whenever CS_DEBUGGED is set, as before, without asking whether a debugger is attached.
     private static let attachCheck = MadeiraConfig.flag("MADEIRA_JIT_ATTACH_CHECK")
 
@@ -246,13 +255,34 @@ enum StikJITHelper {
     /// the 128MB window. Only the first 4KB of each exe are read. nil when none
     /// needs more than 128MB.
     static func fixedBaseWindowMB(in folder: URL) -> (mb: Int, exe: String)? {
+        fixedBaseWindowWalk(in: folder, limited: false).need
+    }
+
+    /// [start-scan] The same walk, with what it did (`summary`, for the log). `limited`
+    /// (env.MADEIRA_START_SCAN_BG, on by default): it stops after 200000 entries or 3
+    /// seconds, whichever comes first, and says so; the exes read up to then still count.
+    /// Known limit: one file-system call that never returns still holds the walk (the
+    /// UI stays live; the log's last line is then "exe-window walk starting").
+    /// Touches no shared state, so it may run off the main thread.
+    static func fixedBaseWindowWalk(in folder: URL, limited: Bool) -> (need: (mb: Int, exe: String)?, summary: String) {
         let winBase: UInt64 = 0x140000000, ceiling: UInt64 = 0x180000000
         guard let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil,
-                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return nil }
+                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+            return (need: nil, summary: "folder could not be opened")
+        }
         var best: (end: UInt64, exe: String)? = nil
         var seen = 0
+        var entries = 0
+        var stopped = "end of folder"
+        let started = Date()
         for case let url as URL in walker {
+            entries += 1
+            if limited {
+                if entries > 200_000 { stopped = "entry limit 200000"; break }
+                if entries % 256 == 0, Date().timeIntervalSince(started) > 3 { stopped = "time limit 3 s"; break }
+            }
             guard url.pathExtension.lowercased() == "exe" else { continue }
+            if limited, Date().timeIntervalSince(started) > 3 { stopped = "time limit 3 s"; break }
             seen += 1
             if seen > 256 { break }
             guard let fh = try? FileHandle(forReadingFrom: url) else { continue }
@@ -278,9 +308,11 @@ enum StikJITHelper {
                 best = (end: end, exe: url.lastPathComponent)
             }
         }
-        guard let found = best else { return nil }
+        let summary = "entries=\(entries) exes=\(min(seen, 256)) stopped=\(seen > 256 ? "exe limit 256" : stopped)"
+            + (best == nil && stopped != "end of folder" ? " (stopped early: a fixed-base exe after this point is not seen; set exe-window-mb by hand if the game needs it)" : "")
+        guard let found = best else { return (need: nil, summary: summary) }
         let mb = Int((found.end - winBase + (16 << 20) - 1) >> 24) * 16
-        return (mb: mb, exe: found.exe)
+        return (need: (mb: mb, exe: found.exe), summary: summary)
     }
 
     /// Allocate a JIT memory pool via BRK #0xf00d WITHOUT detaching the debugger.
@@ -492,9 +524,24 @@ enum StikJITHelper {
                 LogStore.shared.log(String(format: "ml1097: occupant of 0x140000000: region 0x%lx+%luMB prot=%d/%d (kr=%d) user_tag=%u share=%d resident=%u pages; %@",
                                            Int(pa), Int(ps >> 20), pinfo.protection, pinfo.max_protection, pkr,
                                            sinfo.user_tag, Int(sinfo.share_mode), sinfo.pages_resident, image), level: .error)
+                // [win-occupants] what sat in the window at image load, before any of our code ran
+                // (the ml1097 line above is read later and may differ).
+                var occ = madeira_early_win_occ
+                let occN = Int(madeira_early_win_occ_n)
+                if occN == 0 {
+                    LogStore.shared.log("[win-occupants] at image load: none recorded (the window claim did not fail then, or the scan found nothing)")
+                }
+                for i in 0..<min(occN, 6) {
+                    let o = withUnsafePointer(to: &occ) { $0.withMemoryRebound(to: madeira_win_occ.self, capacity: 6) { $0[i] } }
+                    LogStore.shared.log(String(format: "[win-occupants] at image load: 0x%lx+%luKB tag=%u prot=%u",
+                                               Int(o.base), Int(o.size >> 10), o.tag, o.prot), level: .error)
+                }
             }
         }
 
+        // [main-stack-move] what the startup stack move did (JITAllocator.c); "off" when not asked for.
+        let msmNote = String(cString: madeira_stack_move_note())
+        if msmNote != "off" { LogStore.shared.log("[main-stack-move] \(msmNote)", level: msmNote.hasPrefix("moved") ? .success : .error) }
         let goodLow = 0x119000000
         let guestLo = 0x7000000000
         let guestHi = 0x8000000000
@@ -517,8 +564,19 @@ enum StikJITHelper {
         // next allocation of this size is the debugger's.
         var plugs: [(vm_address_t, vm_size_t)] = []
         // madeira-bcd split pool switch (see SPLIT POOL below); the census reads it too.
-        let splitValue = (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "")
+        let splitSet = (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // [pool-split-auto] Test 18 reports: ~90 of 120 shrunk pools came from games with no
+        // pool-split line; with it the same phones got 864-880MB (single run above the
+        // window is only 560-631MB, the main thread's stack sits in it). Unset now means
+        // on; the split only acts when the single pool would not fit ("no split needed"
+        // otherwise). An explicit pool-split = 0 (game or madeira.cfg) still wins.
+        let splitAuto = splitSet.isEmpty
+            && (ProcessInfo.processInfo.environment["MADEIRA_POOL_SPLIT_AUTO"].map { $0 != "0" } ?? true)
+        let splitValue = splitAuto ? "1" : splitSet
+        if splitAuto {
+            LogStore.shared.log("[pool-split-auto] pool-split is not set: on for this launch (a line pool-split = 0, or env.MADEIRA_POOL_SPLIT_AUTO = 0, turns this off)")
+        }
         // Opt-in: keep page-sized remainders in A/B instead of discarding up to
         // 16MB from each free run. The requested A+B budget and region C stay unchanged.
         let pageFit = ["1", "on", "true", "yes"].contains(splitValue)
@@ -584,6 +642,11 @@ enum StikJITHelper {
         } else if exeWinWantedMB > 0 {
             LogStore.shared.log("[exe-window] exe-window-mb = \(exeWinWantedMB) ignored: the executable window is not held", level: .error)
         }
+        let windowGuard = !windowHeld && !skipWindow
+            && (ProcessInfo.processInfo.environment["MADEIRA_POOL_WINDOW_GUARD"].map { $0 != "0" } ?? true)
+        if windowGuard {
+            LogStore.shared.log("[pool-window-guard] the executable window is not held: the census skips it and its free part is plugged during the pool request (env.MADEIRA_POOL_WINDOW_GUARD = 0 turns this off)")
+        }
         do {
             var holes: [(base: vm_address_t, size: vm_address_t)] = []
             var addr = vm_address_t(goodLow)
@@ -600,13 +663,54 @@ enum StikJITHelper {
                 }
                 if kr != KERN_SUCCESS { break }
                 let start = min(addr, vm_address_t(guestLo))
-                if start > prevEnd && start - prevEnd >= 64 << 20 { holes.append((prevEnd, start - prevEnd)) }
+                if start > prevEnd {
+                    // [pool-window-guard] the window was not held (something else sits in
+                    // it): never count its free part as a pool hole, or the pool lands on
+                    // 0x140000000 and is rejected (Project Playtime, run #2).
+                    var parts: [(vm_address_t, vm_address_t)] = [(prevEnd, start)]
+                    if windowGuard {
+                        let wEnd = exeWinBase + exeWinSize
+                        parts = parts.flatMap { (lo, hi) -> [(vm_address_t, vm_address_t)] in
+                            guard lo < wEnd && hi > exeWinBase else { return [(lo, hi)] }
+                            return [(lo, min(hi, exeWinBase)), (max(lo, wEnd), hi)].filter { $0.1 > $0.0 }
+                        }
+                    }
+                    for (lo, hi) in parts where hi - lo >= 64 << 20 { holes.append((lo, hi - lo)) }
+                }
                 prevEnd = max(prevEnd, addr + vm_address_t(rsize))
                 addr = prevEnd
             }
             let desc = holes.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
             LogStore.shared.log("ml1036: free holes >=64MB in [0x119000000,0x7000000000) with the window held: "
                 + (desc.isEmpty ? "NONE" : desc))
+            // [pool-occupants] LOG ONLY (env.MADEIRA_POOL_OCCUPANTS = 0 turns it off). The census names the free
+            // holes but not what fills the gaps between them: RE4 had three holes on 0.2.99 and two smaller ones on
+            // 0.2.101 (about 400-500 MB more mapped at launch) and nothing says what maps it. List the mappings of
+            // 8 MB or more in [0x119000000, 0x180000000) with their VM tag, protection and resident pages (the
+            // first 24), so the next sweep can compare two builds. Read-only: vm_region_recurse_64, no allocation.
+            if ProcessInfo.processInfo.environment["MADEIRA_POOL_OCCUPANTS"] != "0" {
+                var oa = vm_address_t(goodLow)
+                var logged = 0
+                while oa < 0x180000000 && logged < 24 {
+                    var osz: vm_size_t = 0
+                    var odepth: natural_t = 0
+                    var oinfo = vm_region_submap_info_data_64_t()
+                    var ocnt = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.size / MemoryLayout<Int32>.size)
+                    let okr = withUnsafeMutablePointer(to: &oinfo) {
+                        $0.withMemoryRebound(to: Int32.self, capacity: Int(ocnt)) {
+                            vm_region_recurse_64(mach_task_self_, &oa, &osz, &odepth, $0, &ocnt)
+                        }
+                    }
+                    if okr != KERN_SUCCESS || oa >= 0x180000000 { break }
+                    if osz >= 8 << 20 {
+                        LogStore.shared.log(String(format: "[pool-occupants] 0x%lx+%luMB tag=%u prot=%d/%d share=%d resident=%u pages",
+                                                   Int(oa), Int(osz >> 20), oinfo.user_tag, oinfo.protection, oinfo.max_protection,
+                                                   Int(oinfo.share_mode), oinfo.pages_resident))
+                        logged += 1
+                    }
+                    oa += osz
+                }
+            }
             let largest = holes.map { $0.size }.max() ?? 0
             // madeira-bcd pool-pair (pool-split only): two runs ABOVE the window, split
             // only by the main thread's stack, can beat the largest single run when that
@@ -736,6 +840,19 @@ enum StikJITHelper {
             }
         }
 
+        // [pool-window-guard] first-fit must not land in the window's free part.
+        if windowGuard {
+            for h in freeRuns(exeWinBase, exeWinBase + exeWinSize, minSize: 0x4000) {
+                var a = h.base
+                if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
+                    if a == h.base {
+                        plugs.append((a, vm_size_t(h.size)))
+                        LogStore.shared.log(String(format: "[pool-window-guard] plugged 0x%lx+%luKB inside the executable window",
+                                                   Int(h.base), Int(h.size >> 10)))
+                    } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
+                }
+            }
+        }
         var rxPtrOpt: UnsafeMutableRawPointer? = nil
         var requestUnanswered = false
         for attempt in 0..<3 {
@@ -1057,7 +1174,7 @@ enum StikJITHelper {
                         let exemptA = jit_make_region_no_footprint(rwPtr, poolSize, "pool-RW-alias")
                         let exemptB = jit_make_region_no_footprint(rwPtr + holeEnd, Int(second.size), "pool-RW-alias-2")
                         let exemptM = poolMid.map { jit_make_region_no_footprint(rwPtr + Int($0.base - rxAddrV), Int($0.size), "pool-RW-alias-mid") } ?? true
-                        LogStore.shared.log("[no-footprint] pool applied=\(exemptA && exemptB && exemptM)", level: exemptA && exemptB && exemptM ? .success : .error)
+                        LogStore.shared.log("[no-footprint] pool applied=\(exemptA && exemptB && exemptM)", level: StikJITHelper.noFootprintLevel(exemptA && exemptB && exemptM))
                         splitHoles(aSize: poolSize, bOff: holeEnd, rxBase: rxAddrV)
                         if poolMid == nil {
                         LogStore.shared.log(String(format: "[pool-split] JIT pool = RX [0x%lx,0x%lx) %luMB + [0x%lx,0x%lx) %luMB as one "
@@ -1104,7 +1221,7 @@ enum StikJITHelper {
                     let exemptA = jit_make_region_no_footprint(rwPtr, poolSize, "pool-RW-alias")
                     let exemptB = jit_make_region_no_footprint(rwPtr + holeEnd, Int(second.size), "pool-RW-alias-2")
                     let exemptM = poolMid.map { jit_make_region_no_footprint(rwPtr + Int($0.base - rxAddrV), Int($0.size), "pool-RW-alias-mid") } ?? true
-                    LogStore.shared.log("[no-footprint] pool applied=\(exemptA && exemptB && exemptM)", level: exemptA && exemptB && exemptM ? .success : .error)
+                    LogStore.shared.log("[no-footprint] pool applied=\(exemptA && exemptB && exemptM)", level: StikJITHelper.noFootprintLevel(exemptA && exemptB && exemptM))
                     splitHoles(aSize: poolSize, bOff: holeEnd, rxBase: rxAddrV)
                     if poolMid == nil {
                     LogStore.shared.log(String(format: "[pool-split] JIT pool = RX [0x%lx,0x%lx) %luMB + [0x%lx,0x%lx) %luMB as one "
@@ -1140,7 +1257,7 @@ enum StikJITHelper {
                     + "offset=0x\(String(Int(rw) - Int(rxAddrV), radix: 16)) windowHeld=\(windowHeld) rwOverlap=false",
                     level: .success)
                 let exempt = jit_make_region_no_footprint(rwPtr, poolSize, "pool-RW-alias")
-                LogStore.shared.log("[no-footprint] pool applied=\(exempt)", level: exempt ? .success : .error)
+                LogStore.shared.log("[no-footprint] pool applied=\(exempt)", level: StikJITHelper.noFootprintLevel(exempt))
                 lowReady(rwLow, low, rw)
                 LogStore.shared.log("JIT pool ready (debugger still attached).", level: .success)
                 poolTaken = true
@@ -1264,7 +1381,7 @@ enum StikJITHelper {
         // ml359: log the verdict through LogStore.log (which appends to the
         // file) — the ml358 run lost it because the jit_log callback only fed
         // the UI view. Detail (kr / footprint delta) is in the jit_log lines.
-        LogStore.shared.log("[no-footprint] pool applied=\(exempt)", level: exempt ? .success : .error)
+        LogStore.shared.log("[no-footprint] pool applied=\(exempt)", level: StikJITHelper.noFootprintLevel(exempt))
 
         LogStore.shared.log("JIT pool ready (debugger still attached).", level: .success)
         poolTaken = true
