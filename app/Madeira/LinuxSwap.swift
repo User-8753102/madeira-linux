@@ -29,3 +29,14 @@ enum LinuxSwapSettings {
         return max(0, count.int64Value)
     }
 }
+
+/// Settings › Runtimes › Wine Linux › Donated memory (DonorPool.m, LKD_SWAP_DONOR in LKD).
+enum LinuxDonorSettings {
+    static let key = "madeira.obeliskLinux.donorGiB"
+    static let choices = [0, 2, 4, 6]
+    struct Choice { let gibibytes: Int; var mebibytes: Int { gibibytes * 1024 } }
+    static func selected(in defaults: UserDefaults = .standard) -> Choice {
+        let value = (defaults.object(forKey: key) as? NSNumber)?.intValue ?? 0
+        return Choice(gibibytes: choices.contains(value) ? value : 0)
+    }
+}

@@ -118,3 +118,7 @@ int madeira_d3d12_canary_run_log(const char *fixture_dir, const char *dylib_path
  * what was applied, for the [hwinput] log. */
 void madeira_phone_pointer_setup(void);
 const char *madeira_phone_pointer_status(void);
+
+/* DonorPool.m: donated regions mapped together for Wine Linux's swap tier (LKD_SWAP_DONOR).
+ * Returns the bytes mapped at *base, or 0. Blocks up to ~15 s. */
+unsigned long long ObeliskLinuxDonorStart(long megabytes, unsigned long long *base);

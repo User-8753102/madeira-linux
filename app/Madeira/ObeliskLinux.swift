@@ -827,7 +827,20 @@ extension ObeliskLinuxSession {
                 loaded.setCodeCacheMax(192 << 20)
                 loaded.setExitCleanup { ObeliskLinuxSession.removeGameArguments() }
                 "launch".withCString { loaded.setStage($0) }
-                LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB swap=\(swap.mebibytes)MiB ram_budget=4500MiB starting")
+                // 28 Nov: donated memory (MadeiraMemoryHost) as the swap tier's first stage; with
+                // swap Off it is the only one. Pages it cannot cover go to the file or stay in RAM.
+                let donorMiB = LinuxDonorSettings.selected().mebibytes
+                var donorBytes: UInt64 = 0
+                if donorMiB > 0 {
+                    var base: UInt64 = 0
+                    donorBytes = ObeliskLinuxDonorStart(donorMiB, &base)
+                    if donorBytes > 0 { setenv("LKD_SWAP_DONOR", String(format: "%llx:%llx", base, donorBytes), 1) }
+                    else { unsetenv("LKD_SWAP_DONOR") }
+                    LogStore.shared.log("[obelisk-linux] donor pool: \(donorBytes >> 20) of \(donorMiB) MiB donated")
+                } else {
+                    unsetenv("LKD_SWAP_DONOR")
+                }
+                LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB swap=\(swap.mebibytes)MiB donor=\(donorBytes >> 20)MiB ram_budget=4500MiB starting")
                 let argv = ["/bin/sh", "/home/user/.obelisk-launch", "/opt/game/" + game.program]
                 let strings = argv.map { strdup($0)! }
                 defer { strings.forEach { free($0) } }
@@ -1067,6 +1080,7 @@ struct ObeliskLinuxSettingsSection: View {
     @State private var confirmRemove = false
     @State private var removeError: String?
     @AppStorage(LinuxSwapSettings.key) private var swapGiB = LinuxSwapPolicy.defaultGiB
+    @AppStorage(LinuxDonorSettings.key) private var donorGiB = 0
     @State private var freeStorage: Int64?
 
     /// The runtime's version (runtime.json copied with the rootfs) and copy date (state file).
@@ -1089,6 +1103,13 @@ struct ObeliskLinuxSettingsSection: View {
             }.disabled(session.running || session.requiresRestart)
             Text(swapStorageText).font(.caption).foregroundStyle(.secondary)
             Text("The swap file is sparse but can grow up to the selected size. Off may increase memory pressure; compare device results before choosing it for a game.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("Donated memory", selection: $donorGiB) {
+                ForEach(LinuxDonorSettings.choices, id: \.self) { size in
+                    Text(size == 0 ? "Off" : "\(size) GiB").tag(size)
+                }
+            }.disabled(session.running || session.requiresRestart)
+            Text("Memory a Madeira extension gives the game before the swap file, at RAM speed and outside the app's memory limit (Madeira's donor pool). It uses the phone's free RAM: for 12 GB iPhones. With Swap Off it replaces the swap file; what it cannot cover stays in RAM.")
                 .font(.caption).foregroundStyle(.secondary)
             if let removeError { Text(removeError).font(.caption).foregroundStyle(.red) }
             if let text = runtime.status { Text(text).font(.caption) }
