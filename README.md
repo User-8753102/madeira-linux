@@ -23,9 +23,10 @@ are, unmodified, inside a single iOS app.
 | Layer | What it does |
 |---|---|
 | **[FEX-Emu](https://github.com/FEX-Emu/FEX)** | Translates the game's x86 and x86-64 code to ARM64 as it runs. |
-| **[Wine](https://www.winehq.org/)** 11.4 | Provides Windows. It is built for ARM64EC, so Wine itself runs natively and only the game's own code is translated. 32-bit games run through WoW64. |
+| **[Wine](https://www.winehq.org/)** 11.4 (Wine iOS) | Provides Windows. It is built for ARM64EC, so Wine itself runs natively and only the game's own code is translated. 32-bit games run through WoW64. |
 | **[DXMT](https://github.com/3Shain/DXMT)** | Draws Direct3D 9, 10 and 11 with Metal. |
 | **[madeira-d3d12](madeira-d3d12)** | Madeira's own Direct3D 12 implementation on Metal, converting DXIL shaders at run time with Apple's Metal Shader Converter. |
+| **Wine Linux** ([voile-lkd](https://github.com/Zagrios/voile-lkd)) | A second engine, chosen per game (Game details › Engine). A Linux kernel library (LKD) runs inside the app, FEX translates an x86-64 Debian userland and the Linux build of Wine, the wsd server shows its windows and Neptune hands Direct3D to DXMT. Games whose anti-cheat supports Linux, such as Rocket League with Easy Anti-Cheat, run as they would on Linux; the anti-cheat is not modified. |
 
 iOS apps cannot start other programs, so everything runs in one process: even
 Wine's server runs as a thread instead of a separate program.
