@@ -31,6 +31,12 @@ for arch in arm64ec aarch64; do
     B="$R/dxmt/build-$arch"
     X="$W/dxmt-$arch.ini"
     sed "s|@GLOBAL_SOURCE_ROOT@|$R|g" "$R/dxmt/build-$arch-win.txt" > "$X"
+    if [ "$arch" = arm64ec ]; then
+        # Wine 0.2.180's winecrt0 no longer defines the __os_arm64x_* pointers, so DXMT's DLLs take
+        # them from llvm-mingw's chpe.o, which also defines __icall_helper_arm64ec as winecrt0 does.
+        # Both are the same dispatch through __os_arm64x_dispatch_icall: keep the first.
+        printf "\n[built-in options]\nc_link_args = ['-Wl,--allow-multiple-definition']\ncpp_link_args = ['-Wl,--allow-multiple-definition']\n" >> "$X"
+    fi
     # ntdll/winecrt0/dbghelp import libraries are produced by the Wine targets.
     if [ ! -f "$B/build.ninja" ]; then
         SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson setup "$B" "$R/dxmt" \
