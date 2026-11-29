@@ -126,7 +126,8 @@ struct EAInstalledGame: Codable, Sendable {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.endGrace(); self?.resumeFromBackground() }
         }
-        if signedIn, owned.isEmpty { Task { await refreshLibrary(interactive: false) } }
+        // Local test build: also refreshes a cache from before the Steam flag (EAOwnedGame.steam).
+        if signedIn, owned.isEmpty || !owned.contains(where: { $0.steam == true }) { Task { await refreshLibrary(interactive: false) } }
     }
 
     private func loadCache(account: String) {
