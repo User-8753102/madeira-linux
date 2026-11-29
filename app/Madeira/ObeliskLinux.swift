@@ -562,7 +562,7 @@ extension ObeliskLinuxSession {
         # First start of this game under Wine Linux: Wine makes its prefix, then Neptune's guest
         # DLLs from the runtime (copied to the home by the app) replace Wine's own d3d11/dxgi/d3d12.
         echo "[linux-game] stage=prefix-create" >&2
-        /opt/wine/bin/wineboot -i || { echo "[linux-game] wineboot failed" >&2; exit 3; }
+        /opt/wine/bin/wine wineboot -i || { echo "[linux-game] wineboot failed" >&2; exit 3; }
         /opt/wine/bin/wineserver -w
         mkdir -p "$WINEPREFIX/drive_c/windows/system32"
         for dll in /home/user/.obelisk-neptune/*.dll; do
