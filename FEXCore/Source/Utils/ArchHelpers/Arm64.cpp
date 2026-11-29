@@ -1616,6 +1616,29 @@ static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSp
 
   uint64_t Source = SourceReg == 31 ? 0 : GPRs[SourceReg];
 
+  /* Madeira (29 Nov 2026): the byte forms (SWPALB, LDADDALB...). A byte is never
+   * misaligned, so they reach here only through the SMC path: a guest that decrypts
+   * its own code with `lock xchg byte` (Need for Speed Heat, `swpalb w8,w6,[x6]` on its
+   * main image). Without this branch the store was DROPPED (ml1001) and the
+   * decrypted code left wrong. Done with a host atomic on the writable alias. */
+  if (Size == 1) {
+    auto* Ptr = reinterpret_cast<uint8_t*>(Addr);
+    const uint8_t Val = static_cast<uint8_t>(Source);
+    uint8_t Old;
+    switch (Op) {
+    case ATOMIC_ADD_OP: Old = __atomic_fetch_add(Ptr, Val, __ATOMIC_SEQ_CST); break;
+    case ATOMIC_CLR_OP: Old = __atomic_fetch_and(Ptr, static_cast<uint8_t>(~Val), __ATOMIC_SEQ_CST); break;
+    case ATOMIC_EOR_OP: Old = __atomic_fetch_xor(Ptr, Val, __ATOMIC_SEQ_CST); break;
+    case ATOMIC_SET_OP: Old = __atomic_fetch_or(Ptr, Val, __ATOMIC_SEQ_CST); break;
+    case ATOMIC_SWAP_OP: Old = __atomic_exchange_n(Ptr, Val, __ATOMIC_SEQ_CST); break;
+    default: LogMan::Msg::EFmt("Unhandled JIT SIGBUS Atomic mem op 0x{:02x}", Op); return false;
+    }
+    if (ResultReg != 31) {
+      GPRs[ResultReg] = Old;
+    }
+    return true;
+  }
+
   if (Size == 2) {
     auto NOPExpected = [](uint16_t SrcVal, uint16_t) -> uint16_t {
       return SrcVal;
