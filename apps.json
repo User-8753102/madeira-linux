@@ -15,14 +15,23 @@
       "localizedDescription": "Windows games on iPhone and iPad. Nightly test build; source code for each build: github.com/camhoc/Madeira/releases",
       "iconURL": "https://raw.githubusercontent.com/camhoc/Madeira/main/app/Madeira/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
       "tintColor": "#E8772E",
-      "version": "0.2.180",
-      "buildVersion": "180",
-      "versionDate": "2026-11-26",
-      "versionDescription": "Madeira Nightly 0.2.180\nEverything since 0.2.101 (the version number now matches the build number). This is a test build and has not been tested on a device yet: please send a log with Get Help for anything that breaks.\n\nApp\n- Storage screen: see what uses space, remove several games at once, and choose whether their files go too\n- Store pages: Install and Update work from the sheet, and it no longer reopens after you close it\n- Remove from Library: the confirmation now appears on the page you are on\n- Steam: pick the download server in Settings\n- About: shows the version and whether a newer build exists\n- Clearer default resolution label; overlays follow the screen's orientation\n\nControls\n- Attempted fix for controllers that did nothing in Madeira but worked in other apps\n- Option to swap A/B and X/Y on any controller\n- The mouse stick can be turned off from the config\n\nGame fixes (not yet tested on a device)\n- Baldur's Gate 3: Madeira Dock starts the game without Larian's launcher\n- Grounded: recommended settings start the game program directly\n- Stray and other Unreal games: fix for the \"Microsoft Visual C++ Runtime\" box\n- Resident Evil Requiem: new memory settings (turn off with pool-low = 0)\n- Subnautica 2: settings against an early crash\n- Fallout 4: fix for a crash shortly after Play\n- RimWorld: attempt at the blank menu text\n- Garry's Mod: opt-in fix for its folder check (env.MADEIRA_PLAIN_DIR_LINKS = 1)\n- Madeira Dock: retries instead of failing with error 41; games whose program sits in a subfolder find their DLLs\n- Elden Ring: can start without Easy Anti-Cheat (offline only)\n- GTA IV: opt-in wait for its Rockstar launcher pipe\n- Extra logging for Halo: MCC, R.E.P.O. and some crashes\n\nOptional font: the app includes Liberation Sans (SIL Open Font License), renamed to \"Arial\", for games that show no text without it. It is off; turn it on with env.MADEIRA_ARIAL_FONT = 1.",
-      "downloadURL": "https://github.com/camhoc/Madeira/releases/download/0.2.180-og/Madeira.Nightly.180.og.ipa",
-      "size": 234996705,
+      "version": "0.2.181",
+      "buildVersion": "181",
+      "versionDate": "2026-11-29",
+      "versionDescription": "Madeira Nightly 0.2.181\nEverything since 0.2.180. This is a test build and most of it has not been tested on a device yet: please send a log with Get Help for anything that breaks.\nSo far the iPhone build is untested on a device; on iPad it has passed launch and game checks (LEGO Star Wars passed, more in progress).\n\nWhat's New\n- Steam online status: Madeira no longer says you're offline while the JIT shortcut has mobile data switched off (not yet tested on cellular)\n- Library: Select several games and delete them at once; touch and hold a game to Uninstall\n- Stores: a Windows Desktop button, with Add a Free Game and Steam Workshop in the + menu; sign-in is in Settings\n- Add a Free Game: a new sheet\n- Quit game: if a game is still running 30 seconds later, Madeira closes itself (not for games started through Madeira Dock)\n- Storage: rows open their folder in Files; the recycle bins can be emptied\n- Steam Big Picture: off by default, in Settings > Appearance\n- Steam: import a controller layout\n- Downloads: optionally use Wi-Fi and cellular together (off by default, uses mobile data)\n- Graphics packages (experimental): import a .wcp package for one game\n- Get Help: tidier screens and a \"Game stuck? Get Help\" row in the in-game menu\n\nGames (not yet tested on a device)\n- Brown Dust II: fix for the installer's \"Path not found\" error and for the white screen\n- Other 32-bit Delphi programs and Unity games get those two fixes automatically\n- New recommended settings: Halo: The Master Chief Collection, Euro Truck Simulator 2, Resident Evil 5, The Planet Crafter, Welcome to Elderfield, Yume Nikki\n- Updated: Cyberpunk 2077, Project Zomboid, Subnautica 2\n- Halo: MCC can start without Easy Anti-Cheat (offline only)\n\nSteam client\n- The desktop Steam client no longer updates itself to a build Madeira Dock can't use\n- Optional repair for an unsupported client (env.MADEIRA_DOCK_CLIENT_RESEED = 1)\n\nEngine\n- Many crash and stability fixes in Direct3D, FEX, Wine and the iOS layer\n- Updated KosmicKrisp, DXVK and vkd3d-proton\n- Bad audio samples are silenced instead of playing as noise",
+      "downloadURL": "https://github.com/camhoc/Madeira/releases/download/0.2.181-og/Madeira.Nightly.181.og.ipa",
+      "size": 235710936,
       "minOSVersion": "18.0",
       "versions": [
+        {
+          "version": "0.2.181",
+          "buildVersion": "181",
+          "date": "2026-11-29",
+          "localizedDescription": "Madeira Nightly 0.2.181\nEverything since 0.2.180. This is a test build and most of it has not been tested on a device yet: please send a log with Get Help for anything that breaks.\nSo far the iPhone build is untested on a device; on iPad it has passed launch and game checks (LEGO Star Wars passed, more in progress).\n\nWhat's New\n- Steam online status: Madeira no longer says you're offline while the JIT shortcut has mobile data switched off (not yet tested on cellular)\n- Library: Select several games and delete them at once; touch and hold a game to Uninstall\n- Stores: a Windows Desktop button, with Add a Free Game and Steam Workshop in the + menu; sign-in is in Settings\n- Add a Free Game: a new sheet\n- Quit game: if a game is still running 30 seconds later, Madeira closes itself (not for games started through Madeira Dock)\n- Storage: rows open their folder in Files; the recycle bins can be emptied\n- Steam Big Picture: off by default, in Settings > Appearance\n- Steam: import a controller layout\n- Downloads: optionally use Wi-Fi and cellular together (off by default, uses mobile data)\n- Graphics packages (experimental): import a .wcp package for one game\n- Get Help: tidier screens and a \"Game stuck? Get Help\" row in the in-game menu\n\nGames (not yet tested on a device)\n- Brown Dust II: fix for the installer's \"Path not found\" error and for the white screen\n- Other 32-bit Delphi programs and Unity games get those two fixes automatically\n- New recommended settings: Halo: The Master Chief Collection, Euro Truck Simulator 2, Resident Evil 5, The Planet Crafter, Welcome to Elderfield, Yume Nikki\n- Updated: Cyberpunk 2077, Project Zomboid, Subnautica 2\n- Halo: MCC can start without Easy Anti-Cheat (offline only)\n\nSteam client\n- The desktop Steam client no longer updates itself to a build Madeira Dock can't use\n- Optional repair for an unsupported client (env.MADEIRA_DOCK_CLIENT_RESEED = 1)\n\nEngine\n- Many crash and stability fixes in Direct3D, FEX, Wine and the iOS layer\n- Updated KosmicKrisp, DXVK and vkd3d-proton\n- Bad audio samples are silenced instead of playing as noise",
+          "downloadURL": "https://github.com/camhoc/Madeira/releases/download/0.2.181-og/Madeira.Nightly.181.og.ipa",
+          "size": 235710936,
+          "minOSVersion": "18.0"
+        },
         {
           "version": "0.2.180",
           "buildVersion": "180",
@@ -77,6 +86,17 @@
     }
   ],
   "news": [
+    {
+      "title": "Madeira Nightly 0.2.181",
+      "identifier": "nightly-0.2.181",
+      "caption": "New: Select mode in the Library, better Storage screen, Steam Big Picture (off by default), Steam layout import, Get Help improvements, new game settings and many stability fixes. Most is not yet tested with games on a device: please send a log with Get Help if something breaks.",
+      "date": "2026-11-29",
+      "tintColor": "#E8772E",
+      "imageURL": "https://raw.githubusercontent.com/camhoc/Madeira/main/news/news-card.png",
+      "url": "https://github.com/camhoc/Madeira/releases/tag/0.2.181-og",
+      "appID": "com.willfaust.madeora",
+      "notify": true
+    },
     {
       "title": "Madeira Nightly 0.2.180",
       "identifier": "nightly-0.2.180",
