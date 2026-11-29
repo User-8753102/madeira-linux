@@ -509,6 +509,13 @@ struct ObeliskLinuxGame {
     let height: Int
     /// JIT arena size in MiB.
     let arenaMB: Int
+    /// Local test build (EA games): the EA app's environment for the guest, a .reg file for the
+    /// Linux prefix, a host folder of licences copied into it and a link from the prefix's drive_c
+    /// path of the install (relative, forward slashes) to /opt/game. Holds tokens: never logged.
+    var environment: [String: String] = [:]
+    var registry: String? = nil
+    var licenseFolder: URL? = nil
+    var driveCLink: String? = nil
 }
 
 extension ObeliskLinuxSession {
@@ -573,6 +580,27 @@ extension ObeliskLinuxSession {
         [ -f "$WINEPREFIX/system.reg" ] || { echo "[linux-game] prefix not created" >&2; exit 3; }
         echo "complète créée par Wine $(date -u +%Y-%m-%dT%H:%M:%SZ)" > /home/user/prefix.etat
         echo "[linux-game] prefix created" >&2
+    fi
+    # Local test build: what an EA game needs (written by the app, read once, deleted).
+    if [ -f /home/user/.obelisk-env ]; then
+        . /home/user/.obelisk-env; rm -f /home/user/.obelisk-env
+        echo "[linux-game] EA environment read and deleted" >&2
+    fi
+    if [ -f /home/user/.obelisk-ea.reg ]; then
+        /opt/wine/bin/wine regedit /S 'Z:/home/user/.obelisk-ea.reg' && echo "[linux-game] EA registry imported" >&2
+        rm -f /home/user/.obelisk-ea.reg
+    fi
+    if [ -d /home/user/.obelisk-ea-license ]; then
+        lic="$WINEPREFIX/drive_c/ProgramData/Electronic Arts/EA Services/License"
+        mkdir -p "$lic" && cp -f /home/user/.obelisk-ea-license/* "$lic/" 2>/dev/null
+        rm -rf /home/user/.obelisk-ea-license
+        echo "[linux-game] EA licences copied" >&2
+    fi
+    if [ -f /home/user/.obelisk-drivec-link ]; then
+        link="$WINEPREFIX/drive_c/$(cat /home/user/.obelisk-drivec-link)"
+        mkdir -p "$(dirname "$link")"; rm -rf "$link"; ln -s /opt/game "$link"
+        rm -f /home/user/.obelisk-drivec-link
+        echo "[linux-game] install folder linked into drive_c" >&2
     fi
     cd "$(dirname "$exe")"
     /opt/wine/bin/wineserver -p0
@@ -687,6 +715,29 @@ extension ObeliskLinuxSession {
     }
 
     /// Writes the guest arguments to a 0600 file created exclusively; the guest script deletes it.
+    /// Local test build: the EA files the launch script picks up (see launchScript).
+    private static func writeGuestExtras(_ game: ObeliskLinuxGame, home: URL) throws {
+        let fm = FileManager.default
+        for name in [".obelisk-env", ".obelisk-ea.reg", ".obelisk-ea-license", ".obelisk-drivec-link"] {
+            try? fm.removeItem(at: home.appendingPathComponent(name))
+        }
+        if !game.environment.isEmpty {
+            let lines = game.environment.sorted { $0.key < $1.key }.map { name, value in
+                "export \(name)='" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }
+            try writeArguments(lines, to: home.appendingPathComponent(".obelisk-env"))
+        }
+        if let registry = game.registry {
+            try registry.write(to: home.appendingPathComponent(".obelisk-ea.reg"), atomically: true, encoding: .utf8)
+        }
+        if let licenses = game.licenseFolder, fm.fileExists(atPath: licenses.path) {
+            try fm.copyItem(at: licenses, to: home.appendingPathComponent(".obelisk-ea-license"))
+        }
+        if let link = game.driveCLink {
+            try link.write(to: home.appendingPathComponent(".obelisk-drivec-link"), atomically: true, encoding: .utf8)
+        }
+    }
+
     private static func writeArguments(_ arguments: [String], to url: URL) throws {
         try? FileManager.default.removeItem(at: url)
         var data = Data(arguments.map { $0.replacingOccurrences(of: "\n", with: " ") + "\n" }.joined().utf8)
@@ -790,6 +841,7 @@ extension ObeliskLinuxSession {
                 chmod(script.path, 0o755)
                 try? fm.removeItem(at: home.appendingPathComponent(".obelisk-stop"))
                 try Self.writeArguments(arguments, to: home.appendingPathComponent(".obelisk-args"))
+                try Self.writeGuestExtras(game, home: home)
                 let logs = LibraryModel.documents.appendingPathComponent("logs", isDirectory: true)
                 try fm.createDirectory(at: logs, withIntermediateDirectories: true)
                 let log = logs.appendingPathComponent("obelisk-linux-game-\(UUID().uuidString).log")

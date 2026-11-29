@@ -2965,6 +2965,7 @@ struct ContentView: View {
     /// (LibraryEntry.wineLinuxEpicProgram). Only Epic games for now.
     private func startWineLinuxEntry(_ entry: LibraryEntry) {
         if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
+        if entry.eaOfferID != nil { startWineLinuxEAEntry(entry); return }
         guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
             library.error = "Wine Linux starts Epic games only for now."; return
         }
@@ -3011,6 +3012,50 @@ struct ContentView: View {
         logStore.log("[obelisk-linux] play custom \(entry.title) folder=\(split.folder) program=\(split.program) args=\(game.arguments.count)")
         ObeliskLinuxSession.shared.startGame(game, entry: entry)
         if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+    }
+
+    /// Local test build: an EA game under Wine Linux. EALibrary.prepareLaunch does what it does for
+    /// Wine iOS (licence for this machine, sign-in, the EA app's environment, the local service on
+    /// 127.0.0.1, which the guest's loopback reaches); the guest then gets that environment, the
+    /// licences, the EA registry keys and its install folder linked at its drive_c path.
+    /// Unverified: the licence is bound to the hardware Madeira's Wine iOS reports.
+    private func startWineLinuxEAEntry(_ entry: LibraryEntry) {
+        guard let id = entry.eaOfferID, let record = EALibrary.shared.installed[id] else {
+            library.error = "This EA game is not installed."; return
+        }
+        Task { @MainActor in
+            do { try await EALibrary.shared.prepareLaunch(entry) } catch {
+                library.error = "This EA game could not be prepared: \(error.localizedDescription)"; return
+            }
+            var environment: [String: String] = [:]
+            for name in EALibrary.environmentNames { if let value = getenv(name) { environment[name] = String(cString: value) } }
+            let installPath = record.windowsInstallPath.replacingOccurrences(of: "\\", with: "\\\\") + "\\\\"
+            var registry = "REGEDIT4\r\n\r\n"
+            registry += "[HKEY_LOCAL_MACHINE\\Software\\Electronic Arts\\EA Desktop]\r\n\"InstallSuccessful\"=\"true\"\r\n\r\n"
+            registry += "[HKEY_LOCAL_MACHINE\\Software\\Electronic Arts\\Origin]\r\n\"InstallSuccessful\"=\"true\"\r\n"
+            registry += "\"ClientPath\"=\"C:\\\\Windows\\\\System32\\\\conhost.exe\"\r\n\r\n"
+            if let key = record.registryKey, let name = record.registryValue, !key.isEmpty {
+                registry += "[HKEY_LOCAL_MACHINE\\\(key)]\r\n\"\(name)\"=\"\(installPath)\"\r\n\r\n"
+                registry += "[HKEY_LOCAL_MACHINE\\Software\\WOW6432Node\\\(key.lowercased().hasPrefix("software\\") ? String(key.dropFirst(9)) : key)]\r\n\"\(name)\"=\"\(installPath)\"\r\n\r\n"
+            }
+            let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+            var game = ObeliskLinuxGame(
+                key: "ea-" + EALibrary.safeName(id), title: entry.title,
+                folder: LibraryModel.drive.appendingPathComponent(record.folder, isDirectory: true),
+                program: record.launchExe,
+                arguments: Self.splitLinuxArguments(record.arguments + " " + entry.arguments),
+                width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+                arenaMB: 768)
+            game.environment = environment
+            game.registry = registry
+            game.licenseFolder = LibraryModel.drive.appendingPathComponent(EALicense.relativeFolder, isDirectory: true)
+            game.driveCLink = record.folder
+            if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+            logStore.log("[obelisk-linux] play EA \(id) folder=\(record.folder) program=\(record.launchExe) env=\(environment.count)")
+            ObeliskLinuxSession.shared.startGame(game, entry: entry)
+            game.environment = [:]
+            if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+        }
     }
 
     private static func splitLinuxArguments(_ line: String) -> [String] {
