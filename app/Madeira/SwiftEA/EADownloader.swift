@@ -190,7 +190,9 @@ final class EAMeter: @unchecked Sendable {
     }
 
     func set(_ change: (inout EADownloadProgress) -> Void) {
-        lock.lock(); change(&progress); let copy = progress; lock.unlock()
+        // A new phase resets doneBytes: the speed samples of the old one (a verification
+        // up to tens of GB) made `doneBytes - first.1` underflow and trap in add (29 Nov 2026).
+        lock.lock(); change(&progress); samples.removeAll(); let copy = progress; lock.unlock()
         publish(copy)
     }
 
