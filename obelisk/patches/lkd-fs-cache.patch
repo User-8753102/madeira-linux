@@ -1,0 +1,405 @@
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -440,6 +440,9 @@
+ /* Number of times syscall nr hit the unimplemented path (-ENOSYS) since init. ANY, lock-free. */
+ uint64_t lkd_enosys_count(unsigned nr);
+ 
++/* Call after host-side mutation of mounted files or directories during a session. */
++void lkd_fs_cache_invalidate(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/lkd/src/fs/vfs.c
++++ b/lkd/src/fs/vfs.c
+@@ -19,7 +19,118 @@
+ #include <unistd.h>
+ 
+ #include "fs_priv.h"
++#include <time.h>
++
++/* Diagnostic du 15 nov. 2026 (LKD_FS_STATS=1) : résolutions de chemin par montage, toutes les 5 s, et un chemin
++ * échantillonné sur 4096. But : savoir quoi mettre en cache (ADR-0027). */
++static uint64_t st_lookups[33], st_lstat[33], st_readlink, st_last_ns;
++static _Atomic int st_on = -1;
++static _Atomic uint64_t st_hits, st_misses;
++static void st_note(const struct fs_mount *m, int did_lstat, int cache_result)
++{
++    if (st_on < 0) { const char *e = getenv("LKD_FS_STATS"); st_on = e && *e == '1'; }
++    if (!st_on) return;
++    int i = m ? (m->id >= 0 && m->id < 32 ? m->id : 32) : 32;
++    __atomic_add_fetch(&st_lookups[i], 1, __ATOMIC_RELAXED);
++    if (did_lstat) __atomic_add_fetch(&st_lstat[i], 1, __ATOMIC_RELAXED);
++    if (cache_result > 0) atomic_fetch_add_explicit(&st_hits, 1, memory_order_relaxed);
++    if (cache_result < 0) atomic_fetch_add_explicit(&st_misses, 1, memory_order_relaxed);
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, last = __atomic_load_n(&st_last_ns, __ATOMIC_RELAXED);
++    if (last && now - last < 5000000000ull) return;
++    if (!__atomic_compare_exchange_n(&st_last_ns, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
++    unsigned long long hits = atomic_exchange_explicit(&st_hits, 0, memory_order_relaxed);
++    unsigned long long misses = atomic_exchange_explicit(&st_misses, 0, memory_order_relaxed);
++    char line[1024];
++    int w = snprintf(line, sizeof line, "fs-stats: 5 s : readlink=%llu hits=%llu misses=%llu lstat_evites=%llu",
++                     (unsigned long long)__atomic_exchange_n(&st_readlink, 0, __ATOMIC_RELAXED), hits, misses, hits);
++    for (int k = 0; k < fs_mount_count() && w > 0 && (size_t)w < sizeof line; k++) {
++        const struct fs_mount *mm = fs_mount_at(k);
++        int j = mm->id >= 0 && mm->id < 32 ? mm->id : 32;
++        uint64_t a = __atomic_exchange_n(&st_lookups[j], 0, __ATOMIC_RELAXED), b = __atomic_exchange_n(&st_lstat[j], 0, __ATOMIC_RELAXED);
++        if (a) w += snprintf(line + w, sizeof line - (size_t)w, " | %s%s lookups=%llu lstat=%llu", mm->gpath, mm->ro ? " (ro)" : "",
++                             (unsigned long long)a, (unsigned long long)b);
++    }
++    lkd_log("%s", line);
++}
++
++/* ADR-0027. Direct-mapped table, keyed by canonical guest path and mount ID.
++ * The mutex covers only table accesses. A miss never holds it across host I/O.
++ * Mutation invalidates snapshots taken before the host operation completed. */
++enum { CACHE_SLOTS = 2048 };
++struct cache_entry {
++    uint64_t generation;
++    int mount_id;
++    int exists;
++    struct stat st;
++    size_t target_len;
++    char path[PATH_MAX];
++    char target[PATH_MAX];
++};
++static struct cache_entry cache[CACHE_SLOTS];
++static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic uint64_t cache_generation = 1;
++static _Atomic int cache_on = -1;
++
++static int cache_enabled(void)
++{
++    int enabled = atomic_load_explicit(&cache_on, memory_order_relaxed);
++    if (enabled >= 0) return enabled;
++    const char *value = getenv("LKD_FS_CACHE");
++    enabled = value && strcmp(value, "1") == 0;
++    atomic_store_explicit(&cache_on, enabled, memory_order_relaxed);
++    return enabled;
++}
++
++void lkd_fs_cache_invalidate(void)
++{
++    if (!cache_enabled()) return;
++    pthread_mutex_lock(&cache_lock);
++    atomic_fetch_add_explicit(&cache_generation, 1, memory_order_relaxed);
++    pthread_mutex_unlock(&cache_lock);
++}
++
++static struct cache_entry *cache_slot(const struct fs_res *r)
++{
++    uint64_t hash = (uint64_t)r->mnt->id;
++    for (const unsigned char *p = (const unsigned char *)r->gpath; *p; ++p)
++        hash = (hash ^ *p) * 1099511628211ull;
++    return &cache[hash % CACHE_SLOTS];
++}
++
++static int cache_matches(const struct cache_entry *entry, const struct fs_res *r, uint64_t generation)
++{
++    return entry->generation == generation && entry->mount_id == r->mnt->id &&
++           strcmp(entry->path, r->gpath) == 0;
++}
++
++static int cache_get(struct cache_entry *entry, struct fs_res *r, uint64_t generation)
++{
++    pthread_mutex_lock(&cache_lock);
++    int hit = generation == atomic_load_explicit(&cache_generation, memory_order_relaxed) &&
++              cache_matches(entry, r, generation);
++    if (hit) {
++        r->exists = entry->exists;
++        if (entry->exists) r->st = entry->st;
++    }
++    pthread_mutex_unlock(&cache_lock);
++    return hit;
++}
+ 
++static void cache_put(struct cache_entry *entry, const struct fs_res *r, uint64_t generation)
++{
++    pthread_mutex_lock(&cache_lock);
++    if (generation == atomic_load_explicit(&cache_generation, memory_order_relaxed)) {
++        entry->generation = generation;
++        entry->mount_id = r->mnt->id;
++        entry->exists = r->exists;
++        if (r->exists) entry->st = r->st;
++        entry->target_len = 0;
++        strcpy(entry->path, r->gpath);
++    }
++    pthread_mutex_unlock(&cache_lock);
++}
++
+ /* ---- Mount table ------------------------------------------------------------------------------- */
+ 
+ static struct fs_mount g_mounts[FS_MAX_MOUNTS];
+@@ -139,8 +250,11 @@
+         snprintf(nm.fstype, sizeof nm.fstype, "%s", ops && ops->fstype ? ops->fstype : "none");
+     }
+     /* Old strings are leaked on replacement on purpose: concurrent lock-free readers may hold them. */
++    pthread_mutex_lock(&cache_lock);
+     *m = nm;
+     if (idx < 0) atomic_store_explicit(&g_nmounts, n + 1, memory_order_release);
++    atomic_fetch_add_explicit(&cache_generation, 1, memory_order_relaxed);
++    pthread_mutex_unlock(&cache_lock);
+     pthread_mutex_unlock(&g_mount_add_lock);
+     return 0;
+ }
+@@ -149,9 +263,12 @@
+ 
+ void lkd_fs_set_root_ro(int ro)
+ {
++    pthread_mutex_lock(&cache_lock);
+     int n = fs_mount_count();
+     for (int i = 0; i < n; i++)
+         if (strcmp(g_mounts[i].gpath, "/") == 0) g_mounts[i].ro = ro;
++    atomic_fetch_add_explicit(&cache_generation, 1, memory_order_relaxed);
++    pthread_mutex_unlock(&cache_lock);
+ }
+ 
+ int lkd_vfs_mount_bind(const char *guest_path, const char *host_dir, int ro)
+@@ -284,10 +401,20 @@
+     return old;
+ }
+ 
+-void lkd_fs_fsctx_fork_prepare(void) { pthread_mutex_lock(&g_fsctx_lock); pthread_mutex_lock(&g_mount_add_lock); }
+-void lkd_fs_fsctx_fork_parent(void) { pthread_mutex_unlock(&g_mount_add_lock); pthread_mutex_unlock(&g_fsctx_lock); }
++void lkd_fs_fsctx_fork_prepare(void)
++{
++    pthread_mutex_lock(&g_fsctx_lock);
++    pthread_mutex_lock(&g_mount_add_lock);
++    pthread_mutex_lock(&cache_lock);
++    /* Native fork splits the generation. Stop caching in both processes,
++     * whose mounts can still point to the same writable host directories. */
++    atomic_store_explicit(&cache_on, 0, memory_order_relaxed);
++    atomic_fetch_add_explicit(&cache_generation, 1, memory_order_relaxed);
++}
++void lkd_fs_fsctx_fork_parent(void) { pthread_mutex_unlock(&cache_lock); pthread_mutex_unlock(&g_mount_add_lock); pthread_mutex_unlock(&g_fsctx_lock); }
+ void lkd_fs_fsctx_fork_child(void)
+ {
++    lkd_fork_reinit_mutex(&cache_lock, 0);
+     lkd_fork_reinit_mutex(&g_fsctx_lock, 0);
+     lkd_fork_reinit_mutex(&g_mount_add_lock, 0);
+ }
+@@ -343,6 +470,7 @@
+     r->magic = 0;
+     r->host[0] = 0;
+     r->rel = NULL;
++    uint64_t generation = atomic_load_explicit(&cache_generation, memory_order_relaxed);
+     const struct fs_mount *m = fs_mount_find(gpath);
+     r->mnt = m;
+     if (!m) {
+@@ -352,12 +480,24 @@
+     if (m->kind == FS_MNT_HOST) {
+         host_of(m, gpath, r->host, sizeof r->host);
+         if (strlen(r->host) >= PATH_MAX) return -LX_ENAMETOOLONG; /* host PATH_MAX is 1024 */
+-        if (lstat(r->host, &r->st) == 0) { r->exists = 1; return 0; }
+-        int e = errno;
++        struct cache_entry *entry = cache_enabled() && gl < PATH_MAX ? cache_slot(r) : NULL;
++        int hit = entry && cache_get(entry, r, generation);
++        int e = ENOENT;
++        if (!hit) {
++            if (lstat(r->host, &r->st) == 0) r->exists = 1;
++            else e = errno;
++            if (entry && (r->exists
++                    ? S_ISDIR(r->st.st_mode) || S_ISLNK(r->st.st_mode) || (m->ro && S_ISREG(r->st.st_mode))
++                    : m->ro && e == ENOENT))
++                cache_put(entry, r, generation);
++        }
++        st_note(m, !hit, hit ? 1 : entry ? -1 : 0);
++        if (r->exists) return 0;
+         if (e == ENOENT && fs_is_mount_ancestor(gpath)) { r->exists = 1; r->synthetic = 1; return 0; }
+         if (e == ENOENT) return 0;
+         return -lkd_errno_from_darwin(e);
+     }
++    st_note(m, 0, 0);
+     r->rel = rel_of(m, r->gpath);
+     memset(&r->va, 0, sizeof r->va);
+     int rc = m->ops->getattr(t, m->priv, r->rel, 1, &r->va);
+@@ -378,8 +518,32 @@
+ static int64_t res_readlink(lkd_task *t, const struct fs_res *r, char *buf, size_t cap)
+ {
+     if (r->mnt->kind == FS_MNT_HOST) {
++        uint64_t generation = atomic_load_explicit(&cache_generation, memory_order_relaxed);
++        struct cache_entry *entry = cache_enabled() && strlen(r->gpath) < PATH_MAX ? cache_slot(r) : NULL;
++        if (entry) {
++            pthread_mutex_lock(&cache_lock);
++            if (generation == atomic_load_explicit(&cache_generation, memory_order_relaxed) &&
++                cache_matches(entry, r, generation) && entry->target_len) {
++                size_t n = entry->target_len < cap ? entry->target_len : cap;
++                memcpy(buf, entry->target, n);
++                pthread_mutex_unlock(&cache_lock);
++                return (int64_t)n;
++            }
++            pthread_mutex_unlock(&cache_lock);
++        }
++        if (st_on > 0) __atomic_add_fetch(&st_readlink, 1, __ATOMIC_RELAXED);
+         ssize_t n = readlink(r->host, buf, cap);
+-        return n < 0 ? LKD_HOST_ERR() : n;
++        if (n < 0) return LKD_HOST_ERR();
++        if (entry && n > 0 && (size_t)n < cap && (size_t)n <= sizeof entry->target) {
++            pthread_mutex_lock(&cache_lock);
++            if (generation == atomic_load_explicit(&cache_generation, memory_order_relaxed) &&
++                cache_matches(entry, r, generation)) {
++                memcpy(entry->target, buf, (size_t)n);
++                entry->target_len = (size_t)n;
++            }
++            pthread_mutex_unlock(&cache_lock);
++        }
++        return n;
+     }
+     if (!r->mnt->ops->readlink) return -LX_EINVAL;
+     return r->mnt->ops->readlink(t, r->mnt->priv, r->rel, buf, cap);
+--- a/lkd/src/fs/sys_path.c
++++ b/lkd/src/fs/sys_path.c
+@@ -65,6 +65,7 @@
+     if (rc == 0 && (r->exists || dotty(path))) rc = -LX_EEXIST;
+     if (rc == 0) rc = ns_writable(r, 1);
+     if (rc == 0 && mkdir(r->host, (mode_t)(mode & 01777 & ~lkd_vfs_umask(t))) < 0) rc = (int)LKD_HOST_ERR();
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -84,6 +85,7 @@
+     if (rc == 0 && (fs_is_mount_point(r->gpath) || r->synthetic)) rc = -LX_EBUSY;
+     if (rc == 0) rc = ns_writable(r, 0);
+     if (rc == 0 && rmdir(r->host) < 0) rc = (int)LKD_HOST_ERR();
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -96,6 +98,7 @@
+     if (rc == 0 && LX_S_ISDIR(fs_res_mode(r))) rc = -LX_EISDIR;
+     if (rc == 0) rc = ns_writable(r, 0);
+     if (rc == 0 && unlink(r->host) < 0) rc = (int)LKD_HOST_ERR();
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -164,6 +167,7 @@
+         int hr = hf ? renamex_np(ro->host, rn->host, hf) : rename(ro->host, rn->host);
+         if (hr < 0) rc = (int)LKD_HOST_ERR();
+     }
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(ro);
+     free(rn);
+     return rc;
+@@ -197,6 +201,7 @@
+     if (rc == 0 && LX_S_ISDIR(fs_res_mode(ro))) rc = -LX_EPERM;
+     if (rc == 0) rc = ns_writable(rn, 1);
+     if (rc == 0 && linkat(AT_FDCWD, ro->host, AT_FDCWD, rn->host, 0) < 0) rc = (int)LKD_HOST_ERR();
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(ro);
+     free(rn);
+     return rc;
+@@ -219,6 +224,7 @@
+     if (rc == 0 && r->trailing_slash) rc = -LX_ENOENT;
+     if (rc == 0) rc = ns_writable(r, 1);
+     if (rc == 0 && symlink(target, r->host) < 0) rc = (int)LKD_HOST_ERR();
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -256,6 +262,7 @@
+         else hr = mknod(r->host, (mode_t)type | perm, lkd_dev_from_linux(dev));
+         if (hr < 0) rc = (int)LKD_HOST_ERR();
+     }
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -323,6 +330,7 @@
+         if (rc == 0 && LX_S_ISLNK(fs_res_mode(r))) rc = -LX_EOPNOTSUPP;   /* fchmodat2 AT_SYMLINK_NOFOLLOW on a link */
+         if (rc == 0 && fchmodat(AT_FDCWD, r->host, m, AT_SYMLINK_NOFOLLOW) < 0) rc = (int)LKD_HOST_ERR();
+     }
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -339,6 +347,7 @@
+     else if (o->ops == &fs_memfd_ops) rc = fs_memfd_chmod(o, LKD_ARGUI(1));
+     else if ((rc = obj_host(o, &hp)) == 0)
+         rc = o->host_fd >= 0 ? (fchmod(o->host_fd, (mode_t)(LKD_ARGUI(1) & 07777)) < 0 ? (int)LKD_HOST_ERR() : 0) : -LX_EPERM;
++    if (rc == 0 && o->ops != &fs_memfd_ops) lkd_fs_cache_invalidate();
+     lkd_fdobj_put(o);
+     return rc;
+ }
+@@ -358,6 +367,7 @@
+         if (fs_obj_is_path(o)) rc = -LX_EBADF;
+         else if ((rc = obj_host(o, &hp)) == 0)
+             rc = o->host_fd >= 0 ? (fchown(o->host_fd, hu, hg) < 0 ? (int)LKD_HOST_ERR() : 0) : -LX_EPERM;
++        if (rc == 0) lkd_fs_cache_invalidate();
+         lkd_fdobj_put(o);
+         return rc;
+     }
+@@ -378,6 +388,7 @@
+         rc = attr_writable(r);
+         if (rc == 0 && fchownat(AT_FDCWD, r->host, hu, hg, AT_SYMLINK_NOFOLLOW) < 0) rc = (int)LKD_HOST_ERR();
+     }
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -402,6 +413,7 @@
+     else if (rc == 0 && !LX_S_ISREG(fs_res_mode(r))) rc = -LX_EINVAL;
+     if (rc == 0) rc = attr_writable(r);
+     if (rc == 0 && truncate(r->host, len) < 0) rc = (int)LKD_HOST_ERR();
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+@@ -439,6 +451,7 @@
+         rc = attr_writable(r);
+         if (rc == 0 && utimensat(AT_FDCWD, r->host, hp, AT_SYMLINK_NOFOLLOW) < 0) rc = (int)LKD_HOST_ERR();
+     }
++    if (rc == 0) lkd_fs_cache_invalidate();
+     free(r);
+     return rc;
+ }
+--- a/lkd/src/fs/sys_open.c
++++ b/lkd/src/fs/sys_open.c
+@@ -34,6 +34,7 @@
+         mode_t m = (mode_t)(mode & 07777 & ~lkd_vfs_umask(t));
+         int hfd = open(r->host, hflags, m);
+         if (hfd < 0) return LKD_HOST_ERR();
++        lkd_fs_cache_invalidate();
+         if (fstat(hfd, &r->st) < 0) { int e = (int)LKD_HOST_ERR(); close(hfd); return e; }
+         r->exists = 1;
+         /* keep the descriptor of the creation: a file created with mode 0444 is still writable
+@@ -58,7 +59,9 @@
+     if (!(fl & LX_O_PATH) && wants_write && r->mnt->ro && type != LX_S_IFCHR && type != LX_S_IFIFO &&
+         type != LX_S_IFSOCK)
+         return -LX_EROFS;
+-    return fs_open_host(t, r, fl, mode, 0, out);
++    int rc = fs_open_host(t, r, fl, mode, 0, out);
++    if (rc == 0 && !r->mnt->ro && (fl & LX_O_TRUNC)) lkd_fs_cache_invalidate();
++    return rc;
+ }
+ 
+ int lkd_vfs_open(lkd_task *t, int dirfd, const char *gpath, uint32_t fl, uint32_t mode, lkd_fdobj **out)
+--- a/lkd/src/fs/sys_misc.c
++++ b/lkd/src/fs/sys_misc.c
+@@ -393,6 +393,7 @@
+     else if (!(o->kind == LKD_FD_FILE || o->kind == LKD_FD_MEMFD) || !o->ops->ftruncate) r = -LX_EINVAL;
+     else if (acc != LX_O_WRONLY && acc != LX_O_RDWR) r = -LX_EINVAL;
+     else r = o->ops->ftruncate(t, o, len);
++    if (r == 0 && o->kind == LKD_FD_FILE && o->host_fd >= 0) lkd_fs_cache_invalidate();
+     lkd_fdobj_put(o);
+     return r;
+ }
+--- a/lkd/src/fs/xattr.c
++++ b/lkd/src/fs/xattr.c
+@@ -103,6 +103,7 @@
+     int hf = (flags & LX_XATTR_CREATE ? XATTR_CREATE : 0) | (flags & LX_XATTR_REPLACE ? XATTR_REPLACE : 0);
+     int r = x->fd >= 0 ? fsetxattr(x->fd, name, val, size, 0, hf) : setxattr(x->path, name, val, size, 0, hf | XATTR_NOFOLLOW);
+     free(val);
++    if (r == 0) lkd_fs_cache_invalidate();
+     return r < 0 ? host_err() : 0;
+ }
+ 
+@@ -186,6 +187,7 @@
+     if (!user_ok(x->mode)) return -LX_EPERM;
+     if (x->ro) return -LX_EROFS;
+     int r = x->fd >= 0 ? fremovexattr(x->fd, name, 0) : removexattr(x->path, name, XATTR_NOFOLLOW);
++    if (r == 0) lkd_fs_cache_invalidate();
+     return r < 0 ? host_err() : 0;
+ }
+ 

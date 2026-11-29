@@ -1,0 +1,239 @@
+diff --git a/virglrenderer/src/mesa/util/anon_file.c b/virglrenderer/src/mesa/util/anon_file.c
+index c363891..7a9558e 100644
+--- a/virglrenderer/src/mesa/util/anon_file.c
++++ b/virglrenderer/src/mesa/util/anon_file.c
+@@ -35,6 +35,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ 
+ #if defined(HAVE_MEMFD_CREATE) || defined(__FreeBSD__) ||                      \
+     defined(__OpenBSD__) || defined(__APPLE__)
+@@ -136,6 +139,23 @@ os_create_anonymous_file(off_t size, const char *debug_name)
+    fd = syscall(SYS_memfd_create, debug_name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+ #elif defined(__FreeBSD__)
+    fd = shm_open(SHM_ANON, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
++#elif defined(__APPLE__) && TARGET_OS_IPHONE
++   /* The app owns a private temporary directory. The unnamed fd can still
++    * be transferred with SCM_RIGHTS through the in-process renderer. */
++   const char *tmp = getenv("TMPDIR");
++   char *path = NULL;
++   if (!tmp || asprintf(&path, "%s/mesa-shared-XXXXXX", tmp) < 0) {
++      errno = EINVAL;
++      return -1;
++   }
++   fd = mkstemp(path);
++   if (fd >= 0 && (unlink(path) || fcntl(fd, F_SETFD, FD_CLOEXEC))) {
++      int saved = errno;
++      close(fd);
++      errno = saved;
++      fd = -1;
++   }
++   free(path);
+ #elif defined(__APPLE__)
+    /* Under App Sandbox a shm name must live in the app group container, i.e.
+     * be prefixed with the group identifier instead of '/'; anything else is
+diff --git a/virglrenderer/vtest/vtest_server.c b/virglrenderer/vtest/vtest_server.c
+index 5e01697..611c8b2 100644
+--- a/virglrenderer/vtest/vtest_server.c
++++ b/virglrenderer/vtest/vtest_server.c
+@@ -1,3 +1,4 @@
++#include <poll.h>
+ /**************************************************************************
+  *
+  * Copyright (C) 2015 Red Hat Inc.
+@@ -517,82 +518,74 @@ err:
+    exit(1);
+ }
+ 
+-static void vtest_server_wait_clients(void)
++static bool vtest_server_wait_clients(void)
+ {
+    struct vtest_client *client;
+-   fd_set read_fds;
+-   int max_fd = -1;
+-   int ret;
+-
+-   FD_ZERO(&read_fds);
+-
++   size_t count = 0;
++   LIST_FOR_EACH_ENTRY(client, &server.active_clients, head)
++      count += 1 + (client->context_poll_fd >= 0) + (client->context_liveness_fd >= 0);
++
++   /* In the embedded build Wine and the renderer share the fd table. Wine
++    * can put the vtest fd above FD_SETSIZE before the first D3D call. */
++   bool listen_now = server.socket >= 0 && (!count || server.multi_clients);
++   count += listen_now;
++   if (!count)
++      return !list_is_empty(&server.new_clients);
++
++   struct pollfd *fds = calloc(count, sizeof *fds);
++   if (!fds)
++      return false;
++   size_t i = 0;
+    LIST_FOR_EACH_ENTRY(client, &server.active_clients, head) {
+-      FD_SET(client->in_fd, &read_fds);
+-      max_fd = MAX2(client->in_fd, max_fd);
+-
+-      if (client->context_poll_fd >= 0) {
+-         FD_SET(client->context_poll_fd, &read_fds);
+-         max_fd = MAX2(client->context_poll_fd, max_fd);
+-      }
+-
+-      if (client->context_liveness_fd >= 0) {
+-         FD_SET(client->context_liveness_fd, &read_fds);
+-         max_fd = MAX2(client->context_liveness_fd, max_fd);
+-      }
+-   }
+-
+-   /* accept new clients when there is none or when multi_clients is set */
+-   if (server.socket >= 0 && (max_fd < 0 || server.multi_clients)) {
+-      FD_SET(server.socket, &read_fds);
+-      max_fd = MAX2(server.socket, max_fd);
++      fds[i++] = (struct pollfd){.fd = client->in_fd, .events = POLLIN};
++      if (client->context_poll_fd >= 0)
++         fds[i++] = (struct pollfd){.fd = client->context_poll_fd, .events = POLLIN};
++      if (client->context_liveness_fd >= 0)
++         fds[i++] = (struct pollfd){.fd = client->context_liveness_fd, .events = POLLIN};
+    }
++   if (listen_now)
++      fds[i] = (struct pollfd){.fd = server.socket, .events = POLLIN};
+ 
+-   if (max_fd < 0) {
+-      if (!list_is_empty(&server.new_clients)) {
+-         return;
+-      }
+-
+-      fprintf(stderr, "server has no fd to wait\n");
+-      exit(1);
+-   }
+-
+-   ret = select(max_fd + 1, &read_fds, NULL, NULL, NULL);
++   int ret = poll(fds, count, -1);
+    if (ret < 0) {
+-      perror("Failed to select on socket!");
+-      exit(1);
++      int saved = errno;
++      free(fds);
++      if (saved == EINTR)
++         return true;
++      errno = saved;
++      perror("Failed to poll on socket");
++      return false;
+    }
+ 
++   i = 0;
+    LIST_FOR_EACH_ENTRY(client, &server.active_clients, head) {
+-      if (FD_ISSET(client->in_fd, &read_fds)) {
+-         client->in_fd_ready = true;
+-      }
+-
+-      if (client->context_poll_fd >= 0) {
+-         if (FD_ISSET(client->context_poll_fd, &read_fds)) {
+-            client->context_need_poll = true;
+-         }
+-      } else if (client->context) {
+-         client->context_need_poll = true;
+-      }
+-
+-      if (client->context_liveness_fd >= 0 &&
+-          FD_ISSET(client->context_liveness_fd, &read_fds)) {
+-         client->context_need_liveness_check = true;
+-      }
+-   }
+-
+-   if (server.socket >= 0 && FD_ISSET(server.socket, &read_fds)) {
++      client->in_fd_ready = fds[i++].revents != 0;
++      client->context_need_poll = client->context_poll_fd >= 0 ?
++         fds[i++].revents != 0 : client->context != NULL;
++      if (client->context_liveness_fd >= 0)
++         client->context_need_liveness_check = fds[i++].revents != 0;
++   }
++   bool accept_now = listen_now && (fds[i].revents & POLLIN);
++   free(fds);
++   if (accept_now) {
+       int new_fd = accept(server.socket, NULL, NULL);
+       if (new_fd < 0) {
++         if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED)
++            return true;
+          perror("Failed to accept socket.");
+-         exit(1);
++         return false;
+       }
+-
++#ifdef SO_NOSIGPIPE
++      int one = 1;
++      setsockopt(new_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
++#endif
+       if (vtest_server_add_client(new_fd, new_fd)) {
+          perror("Failed to add client.");
+-         exit(1);
++         close(new_fd);
++         return false;
+       }
+    }
++   return true;
+ }
+ 
+ static const char *vtest_client_result_string(enum vtest_client_result ret)
+@@ -740,7 +733,7 @@ static void vtest_server_run(void)
+ 
+    if (server.read_file) {
+       vtest_server_open_read_file();
+-   } else {
++   } else if (server.socket < 0) {
+       vtest_server_open_socket();
+    }
+ 
+@@ -748,7 +741,13 @@ static void vtest_server_run(void)
+       const bool was_empty = list_is_empty(&server.active_clients);
+       bool is_empty;
+ 
+-      vtest_server_wait_clients();
++      if (!vtest_server_wait_clients()) {
++         vtest_server_inactivate_clients();
++         vtest_server_tidy_clients();
++         if (!was_empty)
++            vtest_cleanup_renderer();
++         break;
++      }
+       vtest_server_dispatch_clients();
+ 
+       if (server.do_fork) {
+@@ -783,6 +782,21 @@ static void vtest_server_run(void)
+    vtest_server_close_socket();
+ }
+ 
++/* ObeliskHello owns the listening fd and the process signal handlers.
++ * The render proxy and contexts are built with their thread backends. */
++void vtest_serve_embedded(int listening_fd)
++{
++   server.socket = listening_fd;
++   server.no_virgl = true;
++   server.do_fork = false;
++   server.multi_clients = true;
++   server.ctx_flags = VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_NEPTUNE | VIRGL_RENDERER_RENDER_SERVER;
++   list_inithead(&server.new_clients);
++   list_inithead(&server.active_clients);
++   list_inithead(&server.inactive_clients);
++   vtest_server_run();
++}
++
+ static const struct vtest_command {
+    const char *name;
+    int (*dispatch)(uint32_t);
+diff --git a/virglrenderer/vtest/vtest_server.h b/virglrenderer/vtest/vtest_server.h
+index c3c9952..8b297d4 100644
+--- a/virglrenderer/vtest/vtest_server.h
++++ b/virglrenderer/vtest/vtest_server.h
+@@ -26,6 +26,7 @@
+ #define VTEST_SERVER_H
+ 
+ int vtest_main(int argc, char **argv);
++void vtest_serve_embedded(int listening_fd);
+ 
+ #endif
+ 
