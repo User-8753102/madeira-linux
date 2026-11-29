@@ -1,0 +1,44 @@
+name: VaProbe
+options:
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    # Le compte de dev de Twenty. Vide sur le CI (build non signée).
+    DEVELOPMENT_TEAM: ""
+    SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+# Trois cibles, même code, entitlements différents. Chacune s'installe à part (bundle id
+# distinct) pour comparer les cartes mémoire.
+targets:
+  VaProbe:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.vaprobe
+        CODE_SIGN_ENTITLEMENTS: Entitlements/base.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: VA base
+  VaProbeEVA:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.vaprobe.eva
+        CODE_SIGN_ENTITLEMENTS: Entitlements/eva.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: VA EVA
+  VaProbeIML:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.vaprobe.iml
+        CODE_SIGN_ENTITLEMENTS: Entitlements/iml.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: VA IML

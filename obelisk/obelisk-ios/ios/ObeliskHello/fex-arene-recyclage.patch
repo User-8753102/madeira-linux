@@ -1,0 +1,307 @@
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index 77acfa2b4..c2f9100fe 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -312,7 +312,7 @@ namespace CPU {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
+
+     // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
++    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer(PrevCodeBuffer.get());
+
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 0183694cd..df19dabb0 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -138,6 +138,9 @@ namespace CPU {
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+
++    bool IsCodeBufferStale() const { return !SharedCodeBuffers.IsCurrent(CurrentCodeBuffer.get()); }
++    virtual void MigrateCodeBuffer() {}
++
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 567e25bd9..12580f259 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -70,7 +70,10 @@ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+
+ Dispatcher::~Dispatcher() {
+ #ifdef __APPLE__
+-  if (FEXCore::CodeArena::Active) {
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    if (Arena->Free && GetBufferBase()) {
++      Arena->Free(GetBufferBase(), MAX_DISPATCHER_CODE_SIZE);
++    }
+     return;
+   }
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 7495bf677..8896d638b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -728,6 +728,11 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+       FEXCore::Utils::MemberFunctionToPointerCast PMF(&FEXCore::HLE::SyscallHandler::HandleSyscall);
+       Ptrs.SyscallHandlerObj = reinterpret_cast<uint64_t>(CTX->SyscallHandler);
+       Ptrs.SyscallHandlerFunc = PMF.GetVTableEntry(CTX->SyscallHandler);
++#ifdef __APPLE__
++      if (auto* Arena = FEXCore::CodeArena::Active; Arena && Arena->AllocateGeneration) {
++        Ptrs.SyscallHandlerFunc = reinterpret_cast<uint64_t>(&SyscallThenMigrate);
++      }
++#endif
+     }
+     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
+     Ptrs.LUDIV = reinterpret_cast<uint64_t>(LUDIV);
+@@ -739,6 +744,25 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
+ }
+
++void Arm64JITCore::SyscallThenMigrate(FEXCore::HLE::SyscallHandler* Handler, FEXCore::Core::CpuStateFrame* Frame) {
++  Handler->HandleSyscall(Frame);
++  // A syscall ends its JIT block. Only dispatcher code is on the host stack here.
++  auto* Thread = Frame->Thread;
++  if (Thread->CPUBackend->IsCodeBufferStale()) {
++    auto lk = GuardSignalDeferringSection<std::shared_lock>(
++      static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
++    Thread->CPUBackend->MigrateCodeBuffer();
++  }
++}
++
++void Arm64JITCore::MigrateCodeBuffer() {
++  if (auto Prev = CheckCodeBufferUpdate()) {
++    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    auto lk = ThreadState->LookupCache->AcquireWriteLock();
++    ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
++  }
++}
++
+ void Arm64JITCore::ClearCache() {
+   // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
+   auto PrevCodeBuffer = CurrentCodeBuffer;
+@@ -896,11 +920,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
+                                                                                                "doesn't match up!\n");
+   // Bring CodeBuffer up to date
+-  if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+-    auto lk = ThreadState->LookupCache->AcquireWriteLock();
+-    ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+-  }
++  MigrateCodeBuffer();
+
+   // Attempt to allocate a buffer from the SharedCodeBuffers.
+   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 8bf16d5f3..85dac31b4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -18,6 +18,7 @@ $end_info$
+ #include "Interface/IR/RegisterAllocationData.h"
+
+ #include <FEXCore/Config/Config.h>
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -60,6 +61,8 @@ public:
+   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
+
+   void ClearCache() override;
++  void MigrateCodeBuffer() override;
++  static void SyscallThenMigrate(FEXCore::HLE::SyscallHandler* Handler, FEXCore::Core::CpuStateFrame* Frame);
+
+   void ClearRelocations() override {
+     Relocations.clear();
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index f4e03851f..8eef52bf9 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -8,6 +8,9 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+
++#include <cstdio>
++#include <ctime>
++
+ #if !defined(_WIN32) && !defined(__APPLE__)
+ #include <FEXCore/Utils/PrctlUtils.h>
+ #endif
+@@ -20,15 +23,17 @@ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+ // through the zones of CodeBuffer.
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 512;
+
+-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+-  : AllocatedSize(Size) {
++CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, uint8_t* Reserved)
++  : Ptr(Reserved), AllocatedSize(Size) {
++  if (!Ptr) {
+ #ifdef __APPLE__
+-  if (auto* Arena = FEXCore::CodeArena::Active) {
+-    Ptr = static_cast<uint8_t*>(Arena->Allocate(Size));
+-  } else
++    if (auto* Arena = FEXCore::CodeArena::Active) {
++      Ptr = static_cast<uint8_t*>(Arena->Allocate(Size));
++    } else
+ #endif
+-  {
+-    Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++    {
++      Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++    }
+   }
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+
+@@ -74,6 +79,13 @@ CodeBuffer::~CodeBuffer() {
+   if (auto* Arena = FEXCore::CodeArena::Active) {
+     if (Arena->Free) {
+       Arena->Free(Ptr, AllocatedSize);
++      if (RetiredAt != std::chrono::steady_clock::time_point{}) {
++        const auto Delay = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - RetiredAt);
++        timespec Wall {};
++        clock_gettime(CLOCK_REALTIME, &Wall);
++        fprintf(stderr, "[jit] generation liberee unix=%lld.%03ld bytes=%zu delai_ms=%.3f\n",
++                static_cast<long long>(Wall.tv_sec), Wall.tv_nsec / 1000000, AllocatedSize, Delay.count());
++      }
+     }
+     return;
+   }
+@@ -92,7 +104,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
+   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
+ }
+
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size, uint8_t* Reserved) {
+ #if !defined(_WIN32) && !defined(__APPLE__)
+   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
+   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
+@@ -115,9 +127,10 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+   }
+ #endif
+
+-  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
++  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, Reserved);
+
+   Latest = Buffer;
++  LatestRaw.store(Buffer.get(), std::memory_order_release);
+
+   OnCodeBufferAllocated(Buffer);
+
+@@ -125,6 +138,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+ }
+
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
++  const std::scoped_lock Lock {LatestMutex};
+   if (!Latest) {
+ #ifdef __APPLE__
+     if (auto* Arena = FEXCore::CodeArena::Active) {
+@@ -136,18 +150,26 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+   return Latest;
+ }
+
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+-  if (!Latest) {
+-    // Allocate initial CodeBuffer and return it
+-    return GetLatest();
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const CodeBuffer* Previous) {
++  const std::scoped_lock Lock {LatestMutex};
++  if (Previous != Latest.get()) {
++    // Another thread has already rotated this generation.
++    return Latest;
+   }
+
+-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize());
+-  return AllocateNew(NewCodeBufferSize);
++  size_t Size = std::min(Latest->TotalAllocationSize() * 2, MaxCodeSize());
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active; Arena && Arena->AllocateGeneration) {
++    auto* Reserved = static_cast<uint8_t*>(Arena->AllocateGeneration(Size, Arena->InitialCacheSize));
++    Latest->RetiredAt = std::chrono::steady_clock::now();
++    return AllocateNew(Size, Reserved);
++  }
++#endif
++  return AllocateNew(Size);
+ }
+
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
++  const std::scoped_lock Lock {LatestMutex};
+   return AllocateNew(MaxCodeSize());
+ }
+
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index b61f84361..59043536d 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -13,8 +13,10 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <mutex>
+
+ namespace FEXCore {
+ struct GuestToHostMap;
+@@ -24,13 +26,14 @@ namespace FEXCore::CPU {
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+
+-  CodeBuffer(size_t Size, bool ShouldBeNamed);
++  CodeBuffer(size_t Size, bool ShouldBeNamed, uint8_t* Reserved = nullptr);
+   CodeBuffer(const CodeBuffer&) = delete;
+   CodeBuffer& operator=(const CodeBuffer&) = delete;
+   CodeBuffer(CodeBuffer&& oth) = delete;
+   CodeBuffer& operator=(CodeBuffer&&) = delete;
+
+   ~CodeBuffer();
++  std::chrono::steady_clock::time_point RetiredAt {};
+
+   // Atomically allocate a fixed size buffer out of the current allocated codebuffer.
+   // Lockless because it's just a linear allocator.
+@@ -155,19 +158,24 @@ public:
+
+   // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
++  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const CodeBuffer* Previous);
+
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
+   static size_t MaxCodeSize();
++  bool IsCurrent(const CodeBuffer* Buffer) const {
++    return Buffer == LatestRaw.load(std::memory_order_acquire);
++  }
+
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+
+ private:
++  std::mutex LatestMutex;
+   fextl::shared_ptr<CodeBuffer> Latest;
++  std::atomic<CodeBuffer*> LatestRaw {nullptr};
+
+-  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
++  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size, uint8_t* Reserved = nullptr);
+
+   bool NameJITBuffers {true};
+ };
+diff --git a/FEXCore/include/FEXCore/Utils/CodeArena.h b/FEXCore/include/FEXCore/Utils/CodeArena.h
+index ba269108f..ae205bc68 100644
+--- a/FEXCore/include/FEXCore/Utils/CodeArena.h
++++ b/FEXCore/include/FEXCore/Utils/CodeArena.h
+@@ -16,6 +16,9 @@ struct Hooks {
+   void (*Free)(void*, size_t);
+   // ObeliskHello (J3.1) : taille maximale d'un tampon de code dans l'arène (0 : pas de plafond).
+   size_t MaxCacheSize;
++  // ObeliskHello: choose the largest available generation up to the requested size and host cap.
++  // The host selects and reserves the block under one arena lock and updates Size.
++  void* (*AllocateGeneration)(size_t& Size, size_t Minimum);
+ };
+
+ inline Hooks* Active {};

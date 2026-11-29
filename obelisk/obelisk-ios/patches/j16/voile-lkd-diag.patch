@@ -1,0 +1,85 @@
+diff --git a/fexdarwin/include/Host.h b/fexdarwin/include/Host.h
+index a78a218..d868507 100644
+--- a/fexdarwin/include/Host.h
++++ b/fexdarwin/include/Host.h
+@@ -137,6 +137,8 @@ void RunGuestThread(GuestThread* T);
+ void ForEachThread(void (*Fn)(GuestThread*, void*), void* Arg);
+ // Terminate the whole process (exit_group semantics).
+ [[noreturn]] void ExitProcess(int Code);
++// Diagnostics: maps host pages at HostAddr; ExitProcess checks that they did not change.
++bool ArmWindowCanary(uint64_t HostAddr, size_t Bytes);
+ 
+ // rt_sigreturn: restores the guest context from the signal frame the guest stack pointer designates. Returns the restored
+ // RAX. Sets T->SyscallSetsRip because the guest RIP is loaded from the frame.
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index 02aff28..198a72a 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -104,7 +104,34 @@ void RunGuestThread(GuestThread* T) {
+   // ExecuteThread returns when the thread is told to stop. The process-wide exit paths never get here.
+ }
+ 
++// Diagnostics (J1.6 campaign): host pages placed just past the guest window, filled with a
++// known pattern. An access that the bounds checks missed would read them or change them.
++static const uint8_t* WindowCanary;
++static size_t WindowCanaryBytes;
++constexpr uint8_t WindowCanaryByte = 0xa5;
++
++bool ArmWindowCanary(uint64_t HostAddr, size_t Bytes) {
++  void* P = ::mmap(reinterpret_cast<void*>(HostAddr), Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++  if (P == MAP_FAILED) return false;
++  if (P != reinterpret_cast<void*>(HostAddr)) {
++    ::munmap(P, Bytes);
++    return false;
++  }
++  memset(P, WindowCanaryByte, Bytes);
++  WindowCanary = static_cast<const uint8_t*>(P);
++  WindowCanaryBytes = Bytes;
++  return true;
++}
++
+ [[noreturn]] void ExitProcess(int Code) {
++  if (WindowCanary) {
++    for (size_t I = 0; I < WindowCanaryBytes; ++I) {
++      if (WindowCanary[I] != WindowCanaryByte) {
++        fprintf(stderr, "[fexdarwin] window canary modified at +%#zx\n", I);
++        _exit(99);
++      }
++    }
++  }
+   HitchLog::LogProfileNow("exit");
+   // Diagnostics: FEXDARWIN_EXIT_PAUSE=<seconds> keeps the host process alive before it ends, so its address space can be
+   // inspected with vmmap. The supervisor watchdog still ends it if the run is torn down.
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+index 273390c..4a55d15 100644
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -244,6 +244,12 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+     }
+     Cfg.guest_window_base = Base;
+     Cfg.guest_window_bytes = Top - Base;
++    // FEXDARWIN_GUEST_SIZE=<bytes> (diagnostics): a smaller window, so that its end is not the
++    // top of the host address space and an access past it could reach host memory.
++    if (const char* GS = getenv("FEXDARWIN_GUEST_SIZE"); GS && *GS) {
++      const uint64_t Want = strtoull(GS, nullptr, 0);
++      if (Want && Want < Cfg.guest_window_bytes) Cfg.guest_window_bytes = Want;
++    }
+   }
+   if (int E = lkd_init_config(&Cfg); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init_config failed %d\n", E); return 70; }
+   if (int E = LkdSetup(); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init failed %d\n", E); return 70; }
+@@ -286,6 +292,15 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   Spec.cwd = A.Cwd.c_str();
+   lkd_task* Task = lkd_task_create_main(&Spec);
+   if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
++  // FEXDARWIN_WINDOW_CANARY=1 (diagnostics, with FEXDARWIN_GUEST_SIZE): host pages right after
++  // the window, checked when the process exits (exit code 99 if they changed).
++  if (const char* WC = getenv("FEXDARWIN_WINDOW_CANARY"); WC && *WC == '1') {
++    if (lkd_guest_base + Cfg.guest_window_bytes >= 0x7fff'fe00'0000ULL ||
++        !ArmWindowCanary(lkd_guest_base + ((Cfg.guest_window_bytes + 0x3fff) & ~0x3fffULL), 64 << 10)) {
++      fprintf(stderr, "[fexdarwin] cannot place the window canary after the guest window\n");
++      return 70;
++    }
++  }
+   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
+   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
+   FEXCore::GuestBase = lkd_guest_base;

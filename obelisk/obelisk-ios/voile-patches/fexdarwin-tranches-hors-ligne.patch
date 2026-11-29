@@ -1,0 +1,19 @@
+--- a/fexdarwin/src/DarwinSignalDelegator.cpp
++++ b/fexdarwin/src/DarwinSignalDelegator.cpp
+@@ -715,8 +715,15 @@
+ 
+   if (Sig == SIGTRAP && G->CTX->IsAddressInCodeBuffer(Th, PC)) {
+     const uint32_t Insn = *reinterpret_cast<const uint32_t*>(PC);
+-    const uint32_t Imm = (Insn >> 5) & 0xffff;
++    uint32_t Imm = (Insn >> 5) & 0xffff;
+     const bool IsBrk = (Insn & 0xffe0001f) == 0xd4200000;
++    // Traduction des tranches avec l'erreur hors de la ligne (16 nov.) : le BRK 0x6400|… est dans un bout de code en fin
++    // de bloc, et x23 (GUESTCHECK) contient l'adresse de la traduction en ligne. On y replace le PC pour que l'instruction
++    // invitée retrouvée soit la bonne, puis on traite la faute comme un BRK 0x6000.
++    if (IsBrk && FEXCore::GuestSlotTable && (Imm & 0xfe00) == 0x6400) {
++      DarwinCtx::SetPc(Uc, DarwinCtx::GetReg(Uc, 23));
++      Imm &= ~0x400u;
++    }
+     if (IsBrk && FEXCore::GuestSlotTable && (Imm & 0xfec0) == 0x6200) {
+       const uint64_t HostAddr = DarwinCtx::GetReg(Uc, Imm & 31);
+       const uint64_t SlotBytes = 1ULL << FEXCore::GuestSlotShift;

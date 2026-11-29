@@ -1,0 +1,11 @@
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -416,6 +416,8 @@
+ #ifdef LKD_MONO_PROCESS
+   if (!LkdEnabled()) { fprintf(stderr, "[mono] prototype requires FEXDARWIN_LKD=1\n"); return 2; }
+   Opt.SmcMode = "full"; // independent contexts validate their own code, no shared mtrack policy
++  // 16 nov. 2026 (ADR-0030) : FEXDARWIN_MONO_SMC=mtrack|none|full remplace ce choix.
++  if (const char* M = getenv("FEXDARWIN_MONO_SMC"); M && (!strcmp(M, "mtrack") || !strcmp(M, "none") || !strcmp(M, "full"))) Opt.SmcMode = M;
+ #endif
+   G = new Host();
+   G->Opt = Opt;

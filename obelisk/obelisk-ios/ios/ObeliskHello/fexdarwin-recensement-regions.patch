@@ -1,0 +1,58 @@
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -353,6 +353,43 @@
+   return N;
+ }
+ 
++extern "C" __attribute__((weak)) void obh_guard_exit_hook(void);
++
++// ObeliskHello (lot 5, iPhone) : recensement des régions avant la sortie du garde-fou, pour savoir qui les crée.
++// Regroupées par étiquette VM (user_tag), protection courante et mode de partage ; les 16 groupes les plus nombreux.
++static void CensusRegions(uint64_t Limit) {
++  struct Key { unsigned Tag, Prot, Share; };
++  struct Row { Key K; uint64_t N, Bytes; };
++  static Row Rows[512];
++  unsigned Used = 0;
++  mach_vm_address_t Addr = 0;
++  for (uint64_t N = 0; N < Limit; ++N) {
++    mach_vm_size_t Size = 0;
++    natural_t Depth = 0;
++    vm_region_submap_short_info_data_64_t Info;
++    mach_msg_type_number_t Count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
++    if (mach_vm_region_recurse(mach_task_self(), &Addr, &Size, &Depth, reinterpret_cast<vm_region_recurse_info_t>(&Info), &Count) !=
++        KERN_SUCCESS) break;
++    const Key K {Info.user_tag, static_cast<unsigned>(Info.protection), Info.share_mode};
++    unsigned I = 0;
++    while (I < Used && !(Rows[I].K.Tag == K.Tag && Rows[I].K.Prot == K.Prot && Rows[I].K.Share == K.Share)) ++I;
++    if (I == Used && Used < 512) Rows[Used++] = {K, 0, 0};
++    if (I < Used) { Rows[I].N++; Rows[I].Bytes += Size; }
++    Addr += Size;
++  }
++  for (unsigned Shown = 0; Shown < 16 && Used; ++Shown) {
++    unsigned Best = 0;
++    for (unsigned I = 1; I < Used; ++I) if (Rows[I].N > Rows[Best].N) Best = I;
++    char B[160];
++    int L = snprintf(B, sizeof B, "[fexdarwin] régions : %llu × tag %u prot %u partage %u, %.1f Mio en tout\n",
++                     (unsigned long long)Rows[Best].N, Rows[Best].K.Tag, Rows[Best].K.Prot, Rows[Best].K.Share,
++                     Rows[Best].Bytes / 1048576.0);
++    ssize_t R = write(2, B, L);
++    (void)R;
++    Rows[Best] = Rows[--Used];
++  }
++}
++
+ // ---- thread dump (diagnostics) ----
+ // FEXDARWIN_DUMP_DIR=<host dir>: when <dir>/dump-request appears or changes, every guest process of the family writes
+ // <dir>/dump-<host pid>-<n>.txt: first the backtrace of every host thread (CrashReport::HostThreads), then per guest
+@@ -499,9 +536,11 @@
+         (void)R;
+       }
+       if (N > MaxRegions) {
+         static const char Msg[] = "[fexdarwin] more than 200000 VM regions in this process: ending it to protect the kernel\n";
+         ssize_t R = write(2, Msg, sizeof Msg - 1);
+         (void)R;
++        CensusRegions(MaxRegions + 1);
++        if (obh_guard_exit_hook) obh_guard_exit_hook();
+         _exit(134);
+       }
+     }

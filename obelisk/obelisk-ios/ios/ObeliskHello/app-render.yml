@@ -1,0 +1,20 @@
+include:
+  - app.yml
+targets:
+  ObeliskHello:
+    configFiles:
+      Debug: build/ObeliskHelloRender.xcconfig
+      Release: build/ObeliskHelloRender.xcconfig
+    settings:
+      base:
+        GCC_PREPROCESSOR_DEFINITIONS: "NDEBUG=1 OBH_WITH_NEPTUNE=1"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.2"
+        INFOPLIST_FILE: App/Info-extra.plist
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+    dependencies:
+      - framework: build/DXMTNative.framework
+        embed: true
+        link: false
+        codeSign: true

@@ -1,0 +1,72 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -530,6 +530,38 @@
+ }
+ #endif
+ 
++
++// ObeliskHello, essai iPhone (ADR-0024, suite 19) : plafond de taille des générations JIT par contexte.
++// OBH_CONTEXT_CAPS=N (Mio) : tout contexte FEX sauf celui de RocketLeague.exe voit ses générations bornées à N Mio.
++// Le rôle vient du nom de tâche LKD (fexdarwin) ou du fichier de la section compilée. Repris du banc Mac de Codex.
++#include <mutex>
++#include <map>
++#include <strings.h>
++namespace {
++std::mutex ObhRoleLock;
++std::map<const void*, bool> ObhIsGame;
++}
++extern "C" void obh_ctx_role(const void* Context, const char* Name) {
++  // comm Linux tronqué à 15 caractères : « RocketLeague.ex ».
++  const bool Game = strcasecmp(Name, "RocketLeague.exe") == 0 || (strlen(Name) == 15 && strncasecmp(Name, "RocketLeague.exe", 15) == 0);
++  if (!Game) return;
++  std::lock_guard<std::mutex> Lock(ObhRoleLock);
++  if (!ObhIsGame[Context]) {
++    ObhIsGame[Context] = true;
++    fprintf(stderr, "[plafonds] contexte %p : RocketLeague.exe, sans plafond\n", Context);
++  }
++}
++extern "C" size_t obh_ctx_limit(const void* Context) {
++  static const size_t Cap = [] {
++    const char* V = getenv("OBH_CONTEXT_CAPS");
++    return V && atoi(V) > 0 ? size_t(atoi(V)) << 20 : SIZE_MAX;
++  }();
++  if (Cap == SIZE_MAX) return SIZE_MAX;
++  std::lock_guard<std::mutex> Lock(ObhRoleLock);
++  const auto It = ObhIsGame.find(Context);
++  return It != ObhIsGame.end() && It->second ? SIZE_MAX : Cap;
++}
++
+ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>& Buffer) {
+   if (Config.GlobalJITNaming()) {
+     Symbols.RegisterJITSpace(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
+@@ -1112,6 +1144,14 @@
+   // if this ever fires, we need to serialize the offset into disk cache
+   LOGMAN_THROW_A_FMT(StartAddr == GuestRIP, "StartAddr offset from GuestRIP");
+ 
++  if (Region) {
++    const std::string_view Path = Region->FileInfo.Filename;
++    const auto Base = Path.substr(Path.find_last_of("/\\") + 1);
++    if (Base.size() == 16 && strncasecmp(Base.data(), "RocketLeague.exe", 16) == 0) {
++      obh_ctx_role(static_cast<FEXCore::Context::Context*>(this), "RocketLeague.exe");
++    }
++  }
++
+   // The core managed to compile the code.
+   if (Config.BlockJITNaming()) {
+     auto FragmentBasePtr = CompiledCode.BlockBegin;
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -1,3 +1,5 @@
++#include "Interface/Context/Context.h"
++extern "C" size_t obh_ctx_limit(const void*);
+ // SPDX-License-Identifier: MIT
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
+@@ -162,6 +164,7 @@
+   }
+ 
+   size_t Size = std::min(Latest->TotalAllocationSize() * 2, MaxCodeSize());
++  Size = std::min(Size, obh_ctx_limit(static_cast<FEXCore::Context::Context*>(static_cast<FEXCore::Context::ContextImpl*>(this))));
+ #ifdef __APPLE__
+   if (auto* Arena = FEXCore::CodeArena::Active; Arena && Arena->AllocateGeneration) {
+     auto* Reserved = static_cast<uint8_t*>(Arena->AllocateGeneration(Size, Arena->InitialCacheSize));

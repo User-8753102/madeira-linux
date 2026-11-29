@@ -1,0 +1,57 @@
+name: JetsamProbe
+options:
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""
+    SWIFT_VERSION: "5.0"
+    SWIFT_OBJC_BRIDGING_HEADER: Sources/JetsamProbe.h
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+targets:
+  JetsamBase:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jetsam.base
+        CODE_SIGN_ENTITLEMENTS: Entitlements/Base.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: Jetsam Base
+  JetsamIML:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jetsam.iml
+        CODE_SIGN_ENTITLEMENTS: Entitlements/IML.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: Jetsam IML
+  JetsamIMLEVA:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jetsam.imleva
+        CODE_SIGN_ENTITLEMENTS: Entitlements/IMLEVA.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: Jetsam IMLEVA
+  JetsamDebugMemory:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jetsam.debugmemory
+        CODE_SIGN_ENTITLEMENTS: Entitlements/DebugMemory.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: Jetsam DebugMemory
+  JetsamHenge:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jetsam.henge
+        CODE_SIGN_ENTITLEMENTS: Entitlements/Henge.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: Jetsam Henge

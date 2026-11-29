@@ -1,0 +1,220 @@
+diff --git a/ios/ObeliskHello/App/Engine.cpp b/ios/ObeliskHello/App/Engine.cpp
+index 7a84e3f..6f22a98 100644
+--- a/ios/ObeliskHello/App/Engine.cpp
++++ b/ios/ObeliskHello/App/Engine.cpp
+@@ -66,6 +66,7 @@ size_t configuredCap = 8u << 20;
+ // Banc Mac (OBH_MAC_UNCAPPED=1) ou essai iPhone (OBH_UNCAPPED=1) : tampons bornés par le plus grand bloc libre seulement.
+ bool uncappedCode;
+ std::atomic<uint64_t> codeBlocks {0}; // tampons de code attribués (rotations et agrandissements), pour le relevé
++std::atomic<bool> profiling {false}; // échantillonneur OBH_PROFILE (plus bas)
+ 
+ size_t pageUp(size_t n) { return (n + vm_page_size - 1) & ~(size_t)(vm_page_size - 1); }
+ 
+@@ -370,16 +371,31 @@ void *sample(void *) {
+       wsd_ios_stats(nullptr, &presents, nullptr);
+       std::string st;
+       { std::lock_guard<std::mutex> g(stageLock); st = stage; }
+-      char line[640];
++      // Défauts de page du processus et activité du compresseur (15 nov. : le JIT est normal au banc, le chargement de RL non).
++      static uint64_t lastFaults, lastPageins, lastCow, lastDecomp, lastComp, lastSwapins;
++      task_events_info_data_t ev {};
++      mach_msg_type_number_t evc = TASK_EVENTS_INFO_COUNT;
++      task_info(mach_task_self(), TASK_EVENTS_INFO, reinterpret_cast<task_info_t>(&ev), &evc);
++      vm_statistics64_data_t vs {};
++      mach_msg_type_number_t vsc = HOST_VM_INFO64_COUNT;
++      host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &vsc);
++      char faults[200];
++      snprintf(faults, sizeof faults, " défauts/s=%llu lectures_pages/s=%llu cow/s=%llu décompressions/s=%llu compressions/s=%llu relectures_swap/s=%llu",
++               (unsigned long long)((uint64_t)ev.faults - lastFaults), (unsigned long long)((uint64_t)ev.pageins - lastPageins),
++               (unsigned long long)((uint64_t)ev.cow_faults - lastCow), (unsigned long long)(vs.decompressions - lastDecomp),
++               (unsigned long long)(vs.compressions - lastComp), (unsigned long long)(vs.swapins - lastSwapins));
++      lastFaults = ev.faults; lastPageins = ev.pageins; lastCow = ev.cow_faults;
++      lastDecomp = vs.decompressions; lastComp = vs.compressions; lastSwapins = vs.swapins;
++      char line[900];
+       int n = snprintf(line, sizeof line,
+                        "[obelisk-hello] relevé t=%.1f s threads=%u phys_footprint=%.1f Mio dispo=%.1f Mio arène=%.1f Mio "
+-                       "swap=%.1f Mio swap_delta=%+.1f Mio/s lect=%lld blocs/s écr=%lld blocs/s images/s=%u image_max=%.0f ms shaders=%llu/s pipelines=%llu/s régions_vm=%llu tampons_code/s=%llu thermique=%s étape=%s\n",
++                       "swap=%.1f Mio swap_delta=%+.1f Mio/s lect=%lld blocs/s écr=%lld blocs/s images/s=%u image_max=%.0f ms shaders=%llu/s pipelines=%llu/s régions_vm=%llu tampons_code/s=%llu thermique=%s étape=%s%s\n",
+                        now() - startTime, t, f / 1048576.0, availableMemory() / 1048576.0, obh_arena_used() / 1048576.0,
+                        sw / 1048576.0, ((double)sw - (double)lastSwap) / 1048576.0,
+                        (long long)(ru.ru_inblock - lastIn), (long long)(ru.ru_oublock - lastOut),
+                        presents - lastPresents, wsd_ios_take_max_frame_ns() / 1e6, (unsigned long long)(libs - lastLibs),
+                        (unsigned long long)(pipes - lastPipes), (unsigned long long)regions,
+-                       (unsigned long long)(codeNow - lastCode), thermalName(thermal.load()), st.c_str());
++                       (unsigned long long)(codeNow - lastCode), thermalName(thermal.load()), st.c_str(), faults);
+       lastCode = codeNow;
+       lastLibs = libs; lastPipes = pipes;
+       lastSwap = sw; lastIn = ru.ru_inblock; lastOut = ru.ru_oublock; lastPresents = presents;
+@@ -429,6 +445,7 @@ void reportThreads() {
+ void finish(int status) {
+   if (reported.exchange(true)) return;
+   sampling.store(false);
++  profiling.store(false);
+   pthread_join(sampler, nullptr);
+   fprintf(stderr, "[obelisk-hello] statut invité %d après %.2f s\n", status, now() - startTime);
+   fprintf(stderr, "[obelisk-hello] phys_footprint pic %.1f Mio, fin %.1f Mio ; arène JIT pic %.1f Mio, fin %.1f Mio\n",
+@@ -641,6 +658,95 @@ static size_t argv_count(const char *const *argv) {
+   return n;
+ }
+ 
++
++// ---- échantillonneur (diagnostic, OBH_PROFILE=1) ----
++// Toutes les 10 ms, pour chaque thread hôte en cours d'exécution : PC, LR et une pile courte (chaîne de x29).
++// Lignes « S t thread nom | cadres », un cadre = « J » (arène JIT, code invité traduit) ou « i+offset » (image i).
++// Les images sont décrites une fois par « I i base chemin » ; symboliser sur le Mac avec atos -l base.
++#include <dlfcn.h>
++#include <mach/thread_status.h>
++pthread_t profiler;
++std::string profilePath;
++
++bool inArena(uintptr_t pc) {
++  for (int i = 0; i < regionCount; i++)
++    if (pc >= regions[i].arena.rx && pc - regions[i].arena.rx < regions[i].arena.size) return true;
++  return false;
++}
++
++void *profile(void *) {
++  pthread_setname_np("obh-profil");
++  FILE *out = fopen(profilePath.c_str(), "w");
++  if (!out) return nullptr;
++  setvbuf(out, nullptr, _IOFBF, 1 << 20);
++  const mach_port_t self = mach_thread_self();
++  std::map<uintptr_t, int> images;
++  std::map<mach_port_t, bool> named;
++  auto frame = [&](uintptr_t pc) {
++    pc &= 0x0000ffffffffffffull;
++    if (!pc) return;
++    if (inArena(pc)) { fputs(" J", out); return; }
++    Dl_info info {};
++    if (!dladdr(reinterpret_cast<void *>(pc), &info) || !info.dli_fbase) { fprintf(out, " ?%lx", (unsigned long)pc); return; }
++    uintptr_t base = reinterpret_cast<uintptr_t>(info.dli_fbase);
++    auto it = images.find(base);
++    if (it == images.end()) {
++      int idx = static_cast<int>(images.size());
++      images[base] = idx;
++      fprintf(out, "\nI %d %lx %s\n", idx, (unsigned long)base, info.dli_fname ? info.dli_fname : "?");
++      it = images.find(base);
++    }
++    fprintf(out, " %d+%lx", it->second, (unsigned long)(pc - base));
++  };
++  const double limit = 900;
++  while (profiling.load() && now() - startTime < limit) {
++    thread_act_array_t list;
++    mach_msg_type_number_t n = 0;
++    if (task_threads(mach_task_self(), &list, &n) == KERN_SUCCESS) {
++      double t = now() - startTime;
++      for (mach_msg_type_number_t i = 0; i < n; i++) {
++        mach_port_t th = list[i];
++        thread_basic_info_data_t bi {};
++        mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
++        if (th != self && thread_info(th, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&bi), &bc) == KERN_SUCCESS &&
++            bi.run_state == TH_STATE_RUNNING) {
++          arm_thread_state64_t st {};
++          mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
++          if (thread_get_state(th, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&st), &sc) == KERN_SUCCESS) {
++            if (!named[th]) {
++              named[th] = true;
++              char name[64] = "";
++              if (pthread_t p = pthread_from_mach_thread_np(th)) pthread_getname_np(p, name, sizeof name);
++              fprintf(out, "\nN %x %s\n", th, name);
++            }
++            fprintf(out, "S %.3f %x |", t, th);
++            uintptr_t pc = arm_thread_state64_get_pc(st), lr = arm_thread_state64_get_lr(st), fp = arm_thread_state64_get_fp(st);
++            frame(pc);
++            frame(lr);
++            for (int d = 0; d < 10 && fp; d++) {
++              uintptr_t pair[2] = {0, 0};
++              mach_vm_size_t got = 0;
++              if (vm_read_overwrite(mach_task_self(), fp, sizeof pair, reinterpret_cast<vm_address_t>(pair),
++                                    reinterpret_cast<vm_size_t *>(&got)) != KERN_SUCCESS) break;
++              frame(pair[1]);
++              if (pair[0] <= fp) break;
++              fp = pair[0];
++            }
++            fputc('\n', out);
++          }
++        }
++        mach_port_deallocate(mach_task_self(), th);
++      }
++      vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(list), n * sizeof *list);
++    }
++    static unsigned rounds;
++    if (++rounds % 100 == 0) fflush(out); // environ chaque seconde : un jetsam garde l'essentiel
++    usleep(10 * 1000);
++  }
++  fclose(out);
++  return nullptr;
++}
++
+ extern "C" int obh_run(const char *rootfs, const char *log_path, const char *const *argv, int swap_mb,
+                        obh_done_fn done, void *context) {
+   static std::atomic<bool> started {false};
+@@ -741,6 +847,12 @@ extern "C" int obh_run(const char *rootfs, const char *log_path, const char *con
+   startTime = now();
+   sampling.store(true);
+   pthread_create(&sampler, nullptr, sample, nullptr);
++  if (const char *p = getenv("OBH_PROFILE"); p && *p == '1') {
++    profilePath = std::string(log_path) + ".profil";
++    profiling.store(true);
++    pthread_create(&profiler, nullptr, profile, nullptr);
++    fprintf(stderr, "[obelisk-hello] échantillonneur actif (10 ms, 900 s max) : %s\n", profilePath.c_str());
++  }
+ 
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+diff --git a/ios/ObeliskHello/App/ObeliskHelloApp.swift b/ios/ObeliskHello/App/ObeliskHelloApp.swift
+index a2e06b0..4ef6f5a 100644
+--- a/ios/ObeliskHello/App/ObeliskHelloApp.swift
++++ b/ios/ObeliskHello/App/ObeliskHelloApp.swift
+@@ -36,6 +36,13 @@ let notepadTest = GuestTest(id: "notepad", title: "9. Bureau Wine : notepad (int
+ let triangleTest = GuestTest(id: "triangle60", title: "10. Triangle D3D11 animé (60 s)",
+     argv: ["/bin/sh", "-c",
+            "export VTEST_SOCKET_NAME=/run/obelisk/vtest.sock NPT_DEBUG=force_vtest WINEDLLOVERRIDES='mscoree,mshtml=;d3d11,dxgi=n'; wine /opt/triangle/triangle.exe 60; s=$?; wineserver -k; exit $s"])
++// Banc x86 (tools/j16/bench.c) : lectures dépendantes, écritures, calcul, copie REP ; 3 tours chacun, en ns.
++// Comparaison directe avec le même ELF sous fexdarwin-run sur le Mac (15 nov.).
++let benchTest = GuestTest(id: "banc-x86", title: "Banc x86 (lectures, écritures, calcul, copie)",
++    argv: ["/bin/sh", "-c", "for m in l s a c; do for i in 1 2 3; do echo \"banc $m $(/usr/bin/obbench $m)\"; done; done"])
++// Banc mémoire (guest/obmem.c) : relecture de mémoire ordinaire, de mémoire du fichier swap, et cycles mmap/munmap.
++let memTest = GuestTest(id: "banc-memoire", title: "Banc mémoire (ordinaire, swap, cycles)",
++    argv: ["/bin/sh", "-c", "/usr/bin/obmem a; /usr/bin/obmem s; /usr/bin/obmem c"])
+ let gamepadTest = GuestTest(id: "joycpl", title: "Manette Wine (joy.cpl)",
+                             argv: ["/bin/sh", "-c", "WINEDLLOVERRIDES='mscoree,mshtml=' wine control joy.cpl; s=$?; wineserver -k; exit $s"])
+ 
+@@ -218,7 +225,7 @@ final class Runner: ObservableObject {
+             throw NSError(domain: "ObeliskHello", code: 1, userInfo: [NSLocalizedDescriptionKey: "guestfiles absent du bundle"])
+         }
+         let places = ["dash": "usr/bin/dash", "true": "usr/bin/true", "uname": "usr/bin/uname", "cat": "usr/bin/cat",
+-                      "obtest": "usr/bin/obtest", "libc.so.6": "usr/lib/x86_64-linux-gnu/libc.so.6",
++                      "obtest": "usr/bin/obtest", "obbench": "usr/bin/obbench", "obmem": "usr/bin/obmem", "libc.so.6": "usr/lib/x86_64-linux-gnu/libc.so.6",
+                       "ld-linux-x86-64.so.2": "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                       "libm.so.6": "usr/lib/x86_64-linux-gnu/libm.so.6",
+                       "libgcc_s.so.1": "usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+@@ -307,6 +314,8 @@ final class Runner: ObservableObject {
+         // Plafond de 8 Mio par génération pour tout contexte FEX autre que RocketLeague.exe (banc Mac de la suite 19 :
+         // 888,7 Mio d'arène à l'écran de titre contre 936,7 Mio sans).
+         setenv("OBH_CONTEXT_CAPS", "8", 1)
++        // Diagnostic du chargement lent (15 nov.) : échantillonneur du thread du jeu, journal « .profil ».
++        setenv("OBH_PROFILE", "1", 1)
+         rlNotes.append(lowReserveNote)
+         rlNotes.append("OBH_JIT_PARK_FUTEX=1, tables de liens rendues, OBH_CONTEXT_CAPS=8 (suite 19)")
+         rlNotes.append("LKD_SWAP_MIN_MB=1" + (rlSansEpic ? " ; essai sans compte Epic (aucun argument)" : ""))
+@@ -339,7 +348,9 @@ final class Runner: ObservableObject {
+         }
+         obh_metal_counters_install()
+         let renderer = obh_neptune_start(shortTmp("w"), dxmt.path)
+-        guard renderer == 0 || renderer == -Int32(EALREADY) else { status = "Neptune n’a pas démarré (\(renderer))."; rlMode = false; return }
++        // Version de mesure sans rendu (OBH_WITH_NEPTUNE absent) : le jeu se lance quand même ; il s'arrêtera à la création de sa fenêtre.
++        if renderer == -Int32(ENOTSUP) { rlNotes.append("version sans rendu : Neptune absent, mesure du chargement seulement") }
++        else { guard renderer == 0 || renderer == -Int32(EALREADY) else { status = "Neptune n’a pas démarré (\(renderer))."; rlMode = false; return } }
+         let input = obh_input_start(shortTmp("w"))
+         if input != 0 { status = "Le serveur manette n’a pas démarré (\(input))."; rlMode = false; return }
+         UIApplication.shared.isIdleTimerDisabled = true
+@@ -789,6 +800,8 @@ struct MainView: View {
+                         .disabled(r.running || r.finished)
+                 }
+                 Button(gamepadTest.title) { r.runDesktop(gamepadTest) }
++                Button(benchTest.title) { r.run(benchTest) }
++                Button(memTest.title) { r.run(memTest) }
+                     .disabled(r.running || r.finished)
+                 if r.running && !r.showDesktop && r.desktopSize.width > 0 && r.log.contains("wsd-ios") {
+                     Button("Revenir au bureau Wine") { r.showDesktop = true }

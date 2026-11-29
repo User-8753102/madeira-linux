@@ -1,0 +1,81 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 87d9bd8bf..7495bf677 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -908,7 +908,8 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+ 
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
+ #ifdef __APPLE__
+-      if (FEXCore::CodeArena::Active) {
++      // ObeliskHello (J3.1) : sans libération, l'arène ne peut pas accueillir un tampon plus grand.
++      if (FEXCore::CodeArena::Active && !FEXCore::CodeArena::Active->Free) {
+         return {};
+       }
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 29d645ffd..f4e03851f 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -71,7 +71,10 @@ CodeBuffer::~CodeBuffer() {
+     }
+   }
+ #ifdef __APPLE__
+-  if (FEXCore::CodeArena::Active) {
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    if (Arena->Free) {
++      Arena->Free(Ptr, AllocatedSize);
++    }
+     return;
+   }
+ #endif
+@@ -140,11 +143,21 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+   }
+ 
+   auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
++  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize());
+   return AllocateNew(NewCodeBufferSize);
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+-  return AllocateNew(MAX_CODE_SIZE);
++  return AllocateNew(MaxCodeSize());
++}
++
++size_t SharedCodeBufferManager::MaxCodeSize() {
++#ifdef __APPLE__
++  // ObeliskHello (J3.1) : une arène de quelques dizaines de Mio ne peut pas fournir 512 Mio d'un bloc.
++  if (auto* Arena = FEXCore::CodeArena::Active; Arena && Arena->MaxCacheSize) {
++    return std::min(MAX_CODE_SIZE, Arena->MaxCacheSize);
++  }
++#endif
++  return MAX_CODE_SIZE;
+ }
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index 207610c5c..b61f84361 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -160,6 +160,7 @@ public:
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
++  static size_t MaxCodeSize();
+ 
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+ 
+diff --git a/FEXCore/include/FEXCore/Utils/CodeArena.h b/FEXCore/include/FEXCore/Utils/CodeArena.h
+index 40ecf87bb..ba269108f 100644
+--- a/FEXCore/include/FEXCore/Utils/CodeArena.h
++++ b/FEXCore/include/FEXCore/Utils/CodeArena.h
+@@ -12,6 +12,10 @@ struct Hooks {
+   void* (*Writable)(const void*, size_t);
+   void (*Publish)(void*, size_t);
+   size_t InitialCacheSize;
++  // ObeliskHello (J3.1) : rend un tampon de code à l'arène. Facultatif (nullptr : jamais rendu).
++  void (*Free)(void*, size_t);
++  // ObeliskHello (J3.1) : taille maximale d'un tampon de code dans l'arène (0 : pas de plafond).
++  size_t MaxCacheSize;
+ };
+ 
+ inline Hooks* Active {};

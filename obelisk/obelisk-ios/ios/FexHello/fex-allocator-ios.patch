@@ -1,0 +1,35 @@
+diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
+index 438c6761..47820822 100644
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -8,8 +8,10 @@
+ #include <FEXCore/Utils/PrctlUtils.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #ifdef __APPLE__
++// mach_vm.h n'existe pas dans le SDK iOS public. Les appels vm_* (<mach/vm_map.h>, tirés par
++// <mach/mach.h>) suffisent ici et marchent aussi sur macOS : adresses < 2^47, donc vm_address_t
++// (64 bits sur arm64) convient.
+ #include <mach/mach.h>
+-#include <mach/mach_vm.h>
+ #endif
+ #include <FEXCore/fextl/fmt.h>
+ #include <FEXCore/fextl/memory.h>
+@@ -66,14 +68,14 @@ FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
+ // Returns the free gaps of [Begin, End) in address order. MapsFD is ignored on Darwin (kept for API parity).
+ fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t Begin, uintptr_t End, int MapsFD) {
+   fextl::vector<MemoryRegion> Regions;
+-  mach_vm_address_t Cursor = Begin;
++  vm_address_t Cursor = Begin;
+   while (Cursor < End) {
+-    mach_vm_address_t Addr = Cursor;
+-    mach_vm_size_t Size = 0;
++    vm_address_t Addr = Cursor;
++    vm_size_t Size = 0;
+     vm_region_basic_info_data_64_t Info;
+     mach_msg_type_number_t Count = VM_REGION_BASIC_INFO_COUNT_64;
+     mach_port_t ObjectName = MACH_PORT_NULL;
+-    const kern_return_t kr = mach_vm_region(mach_task_self(), &Addr, &Size, VM_REGION_BASIC_INFO_64,
++    const kern_return_t kr = vm_region_64(mach_task_self(), &Addr, &Size, VM_REGION_BASIC_INFO_64,
+                                             reinterpret_cast<vm_region_info_t>(&Info), &Count, &ObjectName);
+     if (kr != KERN_SUCCESS) {
+       // No region at or after Cursor: everything left is free.

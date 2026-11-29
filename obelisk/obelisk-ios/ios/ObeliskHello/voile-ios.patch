@@ -1,0 +1,170 @@
+diff --git a/fexdarwin/src/GuardedLoadPatch.cpp b/fexdarwin/src/GuardedLoadPatch.cpp
+index 1fe4c11..6a48ac2 100644
+--- a/fexdarwin/src/GuardedLoadPatch.cpp
++++ b/fexdarwin/src/GuardedLoadPatch.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <FEXCore/Core/PatchRegion.h>
+ #include <FEXCore/Utils/GuestBase.h>
++#include <FEXCore/Utils/CodeArena.h>
+ #include <FEXCore/Utils/JITWriteScope.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ 
+@@ -83,7 +84,8 @@ Record* RecordOfSite(uint64_t Pc, uint64_t* SlotBase) {
+ void WriteWord(uint64_t At, uint32_t W) {
+   {
+     FEXCore::Utils::JITWriteScope Scope;
+-    __atomic_store_n(reinterpret_cast<uint32_t*>(At), W, __ATOMIC_RELEASE);
++    // iOS : écrire par l'alias RW de l'arène (sans arène, FEXWritableCode rend l'adresse elle-même).
++    __atomic_store_n(FEXWritableCode(reinterpret_cast<uint32_t*>(At)), W, __ATOMIC_RELEASE);
+   }
+   sys_icache_invalidate(reinterpret_cast<void*>(At), 4);
+ }
+@@ -105,7 +107,7 @@ Description Lookup(uint64_t Addr) {
+ 
+ // Writes Desc into the stub at Slot: a sequence lock on Seq, as the stub reads it. Lock held.
+ void Describe(uint64_t Slot, const Description& Desc) {
+-  auto* D = reinterpret_cast<uint64_t*>(Slot);
++  auto* D = FEXWritableCode(reinterpret_cast<uint64_t*>(Slot), SlotBytes);
+   FEXCore::Utils::JITWriteScope Scope;
+   __atomic_store_n(&D[GuardedLoadStub::SeqOff / 8], GuardedLoadStub::SeqInvalid, __ATOMIC_RELAXED);
+   std::atomic_thread_fence(std::memory_order_seq_cst);
+@@ -174,7 +176,7 @@ void Patch(uint64_t Site, uint32_t Insn, const Description& Desc) {
+   if (!GuardedLoadStub::Emit(Insn, Site, Slot, Code, L)) return; // the slot stays unused
+   {
+     FEXCore::Utils::JITWriteScope Scope;
+-    memcpy(reinterpret_cast<void*>(Slot), Code, GuardedLoadStub::GenPtrOff);
++    memcpy(FEXWritableCode(reinterpret_cast<uint8_t*>(Slot), GuardedLoadStub::GenPtrOff), Code, GuardedLoadStub::GenPtrOff);
+   }
+   R->Site = Site;
+   R->Insn = Insn;
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index d57466c..ca54c01 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -196,7 +196,12 @@ bool ArmWindowCanary(uint64_t HostAddr, size_t Bytes) {
+   return true;
+ }
+ 
++// ObeliskHello (iOS) : l'app hôte reçoit le statut de sortie de l'invité avant _exit. Un hook qui ne
++// revient pas garde l'app en vie pour afficher le résultat. Définition faible vide par défaut.
++extern "C" __attribute__((weak)) void fexdarwin_exit_hook(int) {}
++
+ [[noreturn]] void ExitProcess(int Code) {
++  fexdarwin_exit_hook(Code);
+   if (WindowCanary) {
+     for (size_t I = 0; I < WindowCanaryBytes; ++I) {
+       if (WindowCanary[I] != WindowCanaryByte) {
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index c4fb17c..5bd1c6a 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -1,3 +1,4 @@
++#include <TargetConditionals.h>
+ // SPDX-License-Identifier: MIT
+ // Engine side of the LKD contract (src/lkd/include/lkd/lkd.h): FEXCore provides the CPU, LKD the Linux kernel.
+ // Enabled with FEXDARWIN_LKD=1; the older built-in syscall table of DarwinSyscallHandler stays the default until LKD
+@@ -898,7 +899,9 @@ void ForkChild(lkd_task* t) {
+   // macOS starts the child's thread with the MAP_JIT write state this thread had at its last context switch, not the
+   // one it has now. Switched out inside a JITWriteScope and back in execute mode since, the thread forked a child that
+   // could not execute the dispatcher (SIGBUS on its first instruction, request wine-5, witness w33): set it again here.
++#if TARGET_OS_OSX
+   pthread_jit_write_protect_np(FEXCore::Utils::JITWriteScope::IsOpen() ? 0 : 1);
++#endif
+   auto* T = GT(t);
+   G->CTX->UnlockAfterFork(T->State, true);
+   // task has already switched the identity: this host thread is now the only thread of the child process.
+diff --git a/lkd/src/net/ifaces.c b/lkd/src/net/ifaces.c
+index 578090e..4320c8d 100644
+--- a/lkd/src/net/ifaces.c
++++ b/lkd/src/net/ifaces.c
+@@ -28,7 +28,10 @@
+ #include <net/if.h>
+ #include <net/if_dl.h>
+ #include <net/if_types.h>
++#include <TargetConditionals.h>
++#if !TARGET_OS_IPHONE
+ #include <net/route.h>
++#endif
+ #include <netinet/in.h>
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+@@ -462,6 +465,11 @@ static int put_route(int peer, const struct nroute *rt, uint32_t seq, uint32_t p
+ /* Default gateways of the host for one family: (gateway, host interface name). Returns the count. */
+ static int host_defaults(int af, uint8_t gw[][16], char ifn[][IFNAMSIZ], int cap)
+ {
++#if TARGET_OS_IPHONE
++    /* ObeliskHello : <net/route.h> absent du SDK iOS. Aucune route par défaut annoncée pour l'instant. */
++    (void)af; (void)gw; (void)ifn; (void)cap;
++    return 0;
++#else
+     int mib[6] = { CTL_NET, PF_ROUTE, 0, af, NET_RT_FLAGS, RTF_GATEWAY };
+     size_t len = 0;
+     if (sysctl(mib, 6, NULL, &len, NULL, 0) < 0 || !len) return 0;
+@@ -498,6 +506,7 @@ static int host_defaults(int af, uint8_t gw[][16], char ifn[][IFNAMSIZ], int cap
+     }
+     free(buf);
+     return n;
++#endif
+ }
+ 
+ /* The guest interface of a host interface (default routes), NULL when the guest does not see it. */
+diff --git a/lkd/src/ptrace/transport.c b/lkd/src/ptrace/transport.c
+index 44ae1d0..60a8031 100644
+--- a/lkd/src/ptrace/transport.c
++++ b/lkd/src/ptrace/transport.c
+@@ -14,12 +14,17 @@
+  * process' fcntl locks on it.
+  */
+ #include <fcntl.h>
++#include <TargetConditionals.h>
++#if !TARGET_OS_IPHONE
+ #include <libproc.h>
++#endif
+ #include <sys/sysctl.h>
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/proc.h>
++#if !TARGET_OS_IPHONE
+ #include <sys/proc_info.h>
++#endif
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+diff --git a/lkd/src/task/time.c b/lkd/src/task/time.c
+index 8a62468..b99c48c 100644
+--- a/lkd/src/task/time.c
++++ b/lkd/src/task/time.c
+@@ -11,7 +11,10 @@
+  * The COARSE clocks are as precise as their fine counterpart (the coarse ones are a speed trade-off
+  * on Linux, never a semantic one).
+  */
++#include <TargetConditionals.h>
++#if !TARGET_OS_IPHONE
+ #include <libproc.h>
++#endif
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <sys/resource.h>
+@@ -103,12 +106,21 @@ static int cpu_clock_ns(lkd_task *t, int clk, int64_t *out)
+     }
+     lkd_proc_info pi;
+     if (lkd_proc_lookup(pid, &pi) < 0 || pi.state == LKD_PS_ZOMBIE) return -LX_EINVAL;
++#if TARGET_OS_IPHONE
++    /* ObeliskHello : pas de libproc sur iOS. Un seul processus hôte : le temps du processus hôte. */
++    (void)pi;
++    struct rusage ru;
++    getrusage(RUSAGE_SELF, &ru);
++    *out = which == CPUCLOCK_VIRT ? tv_ns(ru.ru_utime) : tv_ns(ru.ru_utime) + tv_ns(ru.ru_stime);
++    return 0;
++#else
+     struct proc_taskinfo ti;
+     if (proc_pidinfo(pi.host_pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) != (int)sizeof ti) return -LX_EINVAL;
+     /* proc_taskinfo times are in mach absolute time units on arm64 */
+     int64_t u = mach_to_ns(ti.pti_total_user), s = mach_to_ns(ti.pti_total_system);
+     *out = which == CPUCLOCK_VIRT ? u : u + s;
+     return 0;
++#endif
+ }
+ 
+ static int clock_read(lkd_task *t, int clk, int64_t *ns)

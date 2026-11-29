@@ -1,0 +1,26 @@
+diff --git a/FEXCore/include/FEXCore/Utils/JITWriteScope.h b/FEXCore/include/FEXCore/Utils/JITWriteScope.h
+index 107c3d77..d1cfabb7 100644
+--- a/FEXCore/include/FEXCore/Utils/JITWriteScope.h
++++ b/FEXCore/include/FEXCore/Utils/JITWriteScope.h
+@@ -12,12 +12,20 @@
+ // On every other host the class is empty.
+ 
+ #ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
++// pthread_jit_write_protect_np n'existe que sur macOS (modèle MAP_JIT). __APPLE__ est aussi
++// défini sur iOS, où cette API est indisponible : on restreint la branche à macOS. Sur iOS,
++// le W^X est assuré par un alias RW distinct (vm_remap) de la région RX, donc la portée est
++// vide comme sur les autres hôtes.
++#if defined(__APPLE__) && TARGET_OS_OSX
+ #include <pthread.h>
+ #include <libkern/OSCacheControl.h>
+ #endif
+ 
+ namespace FEXCore::Utils {
+-#ifdef __APPLE__
++#if defined(__APPLE__) && TARGET_OS_OSX
+ inline thread_local int JITWriteScopeDepth = 0;
+ 
+ class JITWriteScope final {

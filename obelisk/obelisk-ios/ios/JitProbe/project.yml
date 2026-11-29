@@ -1,0 +1,31 @@
+name: JitProbe
+options:
+  bundleIdPrefix: com.obelisk
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    # Le compte de dev de Twenty. Vide sur le CI (build simulateur non signé).
+    DEVELOPMENT_TEAM: ""
+targets:
+  JitProbe:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jitprobe
+        CODE_SIGN_ENTITLEMENTS: Sources/JitProbe.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging-Header.h
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: JIT Probe
+        UILaunchScreen: {}
+        LSApplicationQueriesSchemes: [stikdebug]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false

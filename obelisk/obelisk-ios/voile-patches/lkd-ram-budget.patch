@@ -1,0 +1,86 @@
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -35,7 +35,8 @@
+     pthread_mutex_t lock;
+     int fd;
+     uint64_t limit, minimum, used;
+-    uint8_t *bits;
++    uint8_t *bits, *ram_bits;
++    uint64_t ram_limit, ram_used;
+     int disabled;
+ } slot_swap = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
+ 
+@@ -83,6 +84,17 @@
+     slot_swap.limit = limit < size ? limit : size;
+     slot_swap.minimum = swap_mib("LKD_SWAP_MIN_MB", 8ull << 20);
+     slot_swap.bits = bits;
++    uint64_t ram_limit = swap_mib("LKD_RAM_BUDGET_MB", 0);
++    if (ram_limit) {
++        slot_swap.ram_bits = calloc((size / mm_hps + 7) / 8, 1);
++        if (slot_swap.ram_bits) {
++            slot_swap.ram_limit = ram_limit < size ? ram_limit : size;
++            lkd_log("mm: slots: RAM budget active: %llu MiB",
++                    (unsigned long long)(slot_swap.ram_limit >> 20));
++        } else {
++            lkd_log("mm: slots: RAM budget unavailable: cannot allocate bitmap");
++        }
++    }
+     lkd_log("mm: slots: swap active: %llu MiB, minimum %llu MiB",
+             (unsigned long long)(slot_swap.limit >> 20), (unsigned long long)(slot_swap.minimum >> 20));
+ }
+@@ -130,6 +142,15 @@
+     if (slot_swap.fd < 0) return;
+     uint64_t offset = swap_offset(host);
+     pthread_mutex_lock(&slot_swap.lock);
++    if (slot_swap.ram_used) {
++        for (uint64_t page = offset / mm_hps, end = (offset + len) / mm_hps; page < end; ++page) {
++            unsigned mask = 1u << (page % 8);
++            if (slot_swap.ram_bits[page / 8] & mask) {
++                slot_swap.ram_bits[page / 8] &= ~mask;
++                slot_swap.ram_used -= mm_hps;
++            }
++        }
++    }
+     uint64_t before = slot_swap.used;
+     for (uint64_t p = 0, n; p < len; p += n) {
+         unsigned marked = swap_marked(offset + p);
+@@ -165,6 +186,27 @@
+     return n;
+ }
+ 
++/* Use ordinary RAM for a prefix of a fresh swap-eligible range. Only count
++ * successful mappings. Their charges are released with the host range. */
++static uint64_t swap_map_ram(uint64_t host, uint64_t len, int prot)
++{
++    if (!slot_swap.ram_limit) return 0;
++    pthread_mutex_lock(&slot_swap.lock);
++    uint64_t available = slot_swap.ram_limit - slot_swap.ram_used;
++    uint64_t n = len < available ? len : available;
++    if (n && mmap((void *)(uintptr_t)host, n, prot,
++                  MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0) != MAP_FAILED) {
++        uint64_t first = swap_offset(host) / mm_hps;
++        for (uint64_t page = first; page < first + n / mm_hps; ++page)
++            slot_swap.ram_bits[page / 8] |= 1u << (page % 8);
++        slot_swap.ram_used += n;
++    } else {
++        n = 0;
++    }
++    pthread_mutex_unlock(&slot_swap.lock);
++    return n;
++}
++
+ static int swap_copy(uint64_t dst, uint64_t src, uint64_t len, int prot, int file)
+ {
+     /* A read-only alias also handles inaccessible or watched source pages without opening
+@@ -639,7 +681,10 @@
+         uint64_t re = ra + rs < end ? ra + rs : end;
+         if (info.max_protection == VM_PROT_NONE) {
+ #ifdef LKD_MONO_PROCESS
+-            if (swap == MM_SWAP_ALLOW && hprot != PROT_NONE) a += swap_map(a, re - a, hprot);
++            if (swap == MM_SWAP_ALLOW && hprot != PROT_NONE) {
++                a += swap_map_ram(a, re - a, hprot);
++                if (a < re) a += swap_map(a, re - a, hprot);
++            }
+             if (a == re) continue;
+ #endif
+             void *p = mmap((void *)(uintptr_t)a, re - a, hprot, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);

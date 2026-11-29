@@ -1,0 +1,1606 @@
+diff --git a/fexdarwin/CMakeLists.txt b/fexdarwin/CMakeLists.txt
+index d137110..e6be6d2 100644
+--- a/fexdarwin/CMakeLists.txt
++++ b/fexdarwin/CMakeLists.txt
+@@ -2,6 +2,10 @@
+ # Stage 1 (FEXCore itself) is built from the patched FEX tree, see README.md. This project only links its static libraries.
+ cmake_minimum_required(VERSION 3.20)
+ project(fexdarwin LANGUAGES C CXX)
++option(LKD_MONO_PROCESS "Experimental single-host-process backend" OFF)
++if(LKD_MONO_PROCESS)
++  add_compile_definitions(LKD_MONO_PROCESS=1)
++endif()
+ 
+ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -17,6 +21,28 @@ set(LKD_LIB "${LKD_DIR}/build/lib/liblkd.a" CACHE FILEPATH "liblkd.a")
+ set(FEX_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/fexcore" CACHE PATH "Build directory of FEXCore (stage 1)")
+ option(FEX_ASSERTIONS "FEXCore (stage 1) was built with ENABLE_ASSERTIONS" OFF)
+ 
++# A global/TLS address-base ABI mismatch must be caught before linking/running.
++function(check_mono_abi build label)
++  if(EXISTS "${build}/CMakeCache.txt")
++    file(STRINGS "${build}/CMakeCache.txt" flag REGEX "^LKD_MONO_PROCESS:BOOL=")
++    string(REGEX REPLACE "^LKD_MONO_PROCESS:BOOL=" "" value "${flag}")
++    set(actual OFF)
++    if(value)
++      set(actual ON)
++    endif()
++    if((LKD_MONO_PROCESS AND NOT actual) OR (NOT LKD_MONO_PROCESS AND actual))
++      message(FATAL_ERROR "${label}: LKD_MONO_PROCESS ABI mismatch; rebuild all stages consistently")
++    endif()
++  elseif(LKD_MONO_PROCESS)
++    message(FATAL_ERROR "${label}: missing build cache; cannot verify LKD_MONO_PROCESS ABI")
++  endif()
++endfunction()
++check_mono_abi("${FEX_BUILD_DIR}" "FEXCore")
++get_filename_component(lkd_lib_dir "${LKD_LIB}" DIRECTORY)
++get_filename_component(lkd_build_dir "${lkd_lib_dir}" DIRECTORY)
++check_mono_abi("${lkd_build_dir}" "LKD")
++
++
+ foreach(L
+     FEXCore/Source/libFEXCore.a FEXCore/Source/libFEXCore_Base.a FEXCore/Source/libJemallocDummy.a
+     External/fmt/libfmt.a External/xxhash/cmake_unofficial/libxxhash.a External/cephes/libcephes_128bit.a
+diff --git a/fexdarwin/include/Host.h b/fexdarwin/include/Host.h
+--- a/fexdarwin/include/Host.h
++++ b/fexdarwin/include/Host.h
+@@ -11,19 +11,32 @@
+ #include <FEXCore/Core/SignalDelegator.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
++#ifdef LKD_MONO_PROCESS
++#include <FEXCore/Utils/GuestBase.h>
++#endif
+ 
+ #include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <pthread.h>
++#ifdef LKD_MONO_PROCESS
++#include <semaphore>
++#endif
+ #include <vector>
+ 
+ class DarwinSyscallHandler;
+ class DarwinSignalDelegator;
+ 
+ struct GuestThread {
++  struct Host* Owner {}; // runtime/address domain owning this CPU state
+   FEXCore::Core::InternalThreadState* State {};
+   pthread_t PThread {};
++#ifdef LKD_MONO_PROCESS
++  GuestThread* ExecSuccessor {};
++  std::binary_semaphore ExecReady {0};
++  bool ReplacedImage {};
++  bool ExitAfterExec {};
++#endif
+   int32_t Tid {};
+   bool IsMain {};
+   uint64_t ClearTidAddr {};  // set_tid_address / CLONE_CHILD_CLEARTID
+@@ -79,6 +92,14 @@
+ };
+ 
+ struct Host {
++#ifdef LKD_MONO_PROCESS
++  FEXCore::GuestSlotConfig DomainSlots {}; // fixed before creating this domain’s FEX context
++  std::atomic<uint64_t> DomainBase {0}, DomainSize {0};
++  void* HeldMm = nullptr;
++  std::atomic<unsigned> RuntimeThreads {0};
++  std::atomic<bool> StopHelpers {false};
++  pthread_t KickHelper {}, WatchHelper {};
++#endif
+   HostOptions Opt;
+   GuestMemory Mem;
+   FEXCore::HostFeatures Features {};
+@@ -98,7 +119,15 @@
+   uint64_t StackSize {};
+ };
+ 
++#ifdef LKD_MONO_PROCESS
++extern thread_local Host* G;
++extern Host* MonoRootHost;
++void BindMonoHost(Host* Owner);
++void DestroyMonoDomain(Host* Owner);
++void ActivateGuestDomain(GuestThread* T);
++#else
+ extern Host* G;
++#endif
+ 
+ // The guest's RFLAGS as the Linux kernel shows them (ptrace registers, signal frames): the defined bits of x86-64
+ // RFLAGS, with reserved bit 1 set. ReconstructCompactedEFLAGS also ORs in the bytes where FEXCore keeps its NZCV copy
+diff --git a/fexdarwin/include/LkdGlue.h b/fexdarwin/include/LkdGlue.h
+index 8029191..4623d6d 100644
+--- a/fexdarwin/include/LkdGlue.h
++++ b/fexdarwin/include/LkdGlue.h
+@@ -9,6 +9,10 @@ struct CpuStateFrame;
+ struct InternalThreadState;
+ } // namespace FEXCore::Core
+ 
++#ifdef LKD_MONO_PROCESS
++void ResumeExecGuest(GuestThread* T);
++#endif
++
+ bool LkdEnabled();                      // FEXDARWIN_LKD=1
+ int LkdSetup();                         // installs the kick handler and calls lkd_init
+ void LkdHandleSyscall(GuestThread* T, FEXCore::Core::CpuStateFrame* Frame);
+diff --git a/fexdarwin/include/LkdLoader.h b/fexdarwin/include/LkdLoader.h
+index 67ef29d..ff5caf1 100644
+--- a/fexdarwin/include/LkdLoader.h
++++ b/fexdarwin/include/LkdLoader.h
+@@ -8,7 +8,11 @@ struct GuestThread;
+ 
+ // Top of the initial stack of every program: 64 MiB under the top of the guest window, above LKD's mmap base (window
+ // top - 128 MiB), like Linux places the stack above the mmap area. Set once the window is known (main.cpp).
++#ifdef LKD_MONO_PROCESS
++extern thread_local uint64_t LkdStackTop;
++#else
+ extern uint64_t LkdStackTop;
++#endif
+ 
+ struct LkdLoadRequest {
+   std::string GuestPath;          // path of the executable inside the guest root
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -13,7 +13,31 @@
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
++#ifdef LKD_MONO_PROCESS
++#include "LkdGlue.h"
++#include "LkdLoader.h"
++thread_local Host* G = nullptr;
++Host* MonoRootHost = nullptr;
++void BindMonoHost(Host* Owner) {
++  G = Owner;
++  FEXCore::GuestBase = Owner->DomainBase.load();
++  FEXCore::GuestSize = Owner->DomainSize.load();
++  FEXCore::InstallGuestSlotConfig(Owner->DomainSlots);
++  lkd_guest_slot_table = reinterpret_cast<const int64_t*>(Owner->DomainSlots.Table);
++  lkd_guest_slot_shift = Owner->DomainSlots.Shift;
++}
++void ActivateGuestDomain(GuestThread* T) {
++  G = T->Owner;
++  lkd_set_current(T->Task);
++  lkd_mono_activate_task(T->Task);
++  G->DomainBase.store(lkd_guest_base);
++  G->DomainSize.store(lkd_guest_size);
++  BindMonoHost(G);
++  LkdStackTop = lkd_guest_size - (64ULL << 20);
++}
++#else
+ Host* G = nullptr;
++#endif
+ 
+ GuestThread* CreateGuestThread(GuestThread* Parent) {
+   using FEXCore::Core::CPUState;
+@@ -36,6 +60,13 @@
+     return nullptr;
+   }
+   auto* T = new GuestThread();
++  T->Owner = G;
++#ifdef LKD_MONO_PROCESS
++  ++G->RuntimeThreads;
++#endif
++#ifdef LKD_MONO_PROCESS
++  if (!Parent && !MonoRootHost) MonoRootHost = G;
++#endif
+   T->Tid = Parent ? ++G->NextTid + G->Pid : G->Pid;
+   T->IsMain = Parent == nullptr;
+   T->State = State;
+@@ -80,14 +111,18 @@
+ 
+ void DestroyGuestThread(GuestThread* T) {
+   {
+-    std::lock_guard<std::mutex> lk(G->ThreadsLock);
+-    std::erase(G->Threads, T);
++    std::lock_guard<std::mutex> lk(T->Owner->ThreadsLock);
++    std::erase(T->Owner->Threads, T);
+   }
+-  G->CTX->DestroyThread(T->State);
++  T->Owner->CTX->DestroyThread(T->State);
+   if (T->CallRetAlloc) {
+     ::munmap(T->CallRetAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_HOST_PAGE_SIZE);
+   }
++  Host* Owner = T->Owner;
+   delete T;
++#ifdef LKD_MONO_PROCESS
++  if (--Owner->RuntimeThreads == 0) DestroyMonoDomain(Owner);
++#endif
+ }
+ 
+ void ForEachThread(void (*Fn)(GuestThread*, void*), void* Arg) {
+@@ -96,13 +131,28 @@
+ }
+ 
+ void RunGuestThread(GuestThread* T) {
+-  namespace X = FEXCore::X86State;
++#ifdef LKD_MONO_PROCESS
++  ActivateGuestDomain(T);
++  { std::lock_guard<std::mutex> Lk(G->ThreadsLock); T->PThread = pthread_self(); }
++#endif
+   G->Signals->RegisterThread(T);
+-  auto& St = T->State->CurrentFrame->State;
+-  St.rip = T->StartRip;
+-  St.gregs[X::REG_RSP] = T->StartRsp;
+-  St.gregs[X::REG_RAX] = T->StartRax;
+-  if (T->StartFsBase) St.fs_cached = T->StartFsBase;
++#ifdef LKD_MONO_PROCESS
++  if (T->ReplacedImage) {
++    ResumeExecGuest(T);
++  } else
++#endif
++  {
++    namespace X = FEXCore::X86State;
++    auto& St = T->State->CurrentFrame->State;
++    St.rip = T->StartRip;
++    St.gregs[X::REG_RSP] = T->StartRsp;
++    St.gregs[X::REG_RAX] = T->StartRax;
++#ifdef LKD_MONO_PROCESS
++    St.fs_cached = T->StartFsBase;
++#else
++    if (T->StartFsBase) St.fs_cached = T->StartFsBase;
++#endif
++  }
+   G->CTX->ExecuteThread(T->State);
+   // ExecuteThread returns when the thread is told to stop. The process-wide exit paths never get here.
+ }
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -6,10 +6,12 @@
+ #include "GuardedLoadPatch.h"
+ #include "CrashReport.h"
+ #include "DarwinSignalDelegator.h"
++#include "DarwinSyscallHandler.h"
+ #include "HitchLog.h"
+ #include "GuestSignalAbi.h"
+ #include "Host.h"
+ #include "LkdGlue.h"
++#include "GuestRead.h"
+ #include "LkdLoader.h"
+ 
+ #include <FEXCore/Core/X86Enums.h>
+@@ -17,6 +19,7 @@
+ #include <FEXCore/Utils/JITWriteScope.h>
+ 
+ #include <cerrno>
++#include <condition_variable>
+ #include <csignal>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -51,6 +54,14 @@
+ 
+ namespace {
+ constexpr int KickSignal = SIGUSR2;
++#ifdef LKD_MONO_PROCESS
++// External task callbacks must finish before its engine_data is cleared at exit.
++// A kernel task reference alone does not retain the GuestThread/FEX state.
++std::recursive_mutex EngineTaskLock;
++#define MONO_TASK_GUARD std::lock_guard<std::recursive_mutex> CallbackGuard(EngineTaskLock)
++#else
++#define MONO_TASK_GUARD
++#endif
+ 
+ GuestThread* GT(lkd_task* t) {
+   return static_cast<GuestThread*>(lkd_task_engine_data(t));
+@@ -58,6 +69,7 @@
+ 
+ // ---- registers ----
+ int GetRegs(lkd_task* t, lkd_regs* R) {
++  MONO_TASK_GUARD;
+   auto* T = GT(t);
+   if (!T) return -LX_ESRCH;
+   if (T != CurrentGuestThread && !T->Stopped.load()) return -LX_ESRCH; // a running task's registers are not in memory
+@@ -80,6 +92,7 @@
+ }
+ 
+ int SetRegs(lkd_task* t, const lkd_regs* R) {
++  MONO_TASK_GUARD;
+   auto* T = GT(t);
+   if (!T) return -LX_ESRCH;
+   if (T != CurrentGuestThread && !T->Stopped.load()) return -LX_ESRCH;
+@@ -104,6 +117,7 @@
+ }
+ 
+ int GetFp(lkd_task* t, int Kind, void* Buf, size_t* Len) {
++  MONO_TASK_GUARD;
+   auto* T = GT(t);
+   if (!T) return -LX_ESRCH;
+   Linux::XState Xs;
+@@ -116,6 +130,7 @@
+ }
+ 
+ int SetFp(lkd_task* t, int Kind, const void* Buf, size_t Len) {
++  MONO_TASK_GUARD;
+   auto* T = GT(t);
+   if (!T) return -LX_ESRCH;
+   Linux::XState Xs;
+@@ -145,7 +160,54 @@
+ std::mutex DeadLock;
+ std::vector<std::pair<GuestThread*, pthread_t>> DeadThreads;
+ 
++#ifdef LKD_MONO_PROCESS
++std::condition_variable DeadChanged;
++std::atomic<bool> MonoExitRequested {false};
++void DestroyMonoDomainImpl(Host* Owner) {
++  Host* Saved = G;
++  BindMonoHost(Owner);
++  Owner->StopHelpers.store(true);
++  ++KickEpoch;
++  os_sync_wake_by_address_all(&KickEpoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++  if (Owner->KickHelper) pthread_join(Owner->KickHelper, nullptr);
++  if (Owner->WatchHelper) pthread_join(Owner->WatchHelper, nullptr);
++  // mm invalidations still need the context; release mm before destroying CTX.
++  if (Owner->HeldMm) lkd_mono_drop_mm(Owner->HeldMm);
++  fprintf(stderr, "[mono] released domain base=%#llx\n", (unsigned long long)Owner->DomainBase.load());
++  Owner->CTX.reset();
++  delete Owner;
++  G = Saved == Owner ? nullptr : Saved;
++  if (G) BindMonoHost(G);
++}
++void* MonoReaper(void*) {
++  for (;;) {
++    std::vector<std::pair<GuestThread*, pthread_t>> Dead;
++    {
++      std::unique_lock<std::mutex> Lk(DeadLock);
++      DeadChanged.wait(Lk, [] { return !DeadThreads.empty(); });
++      Dead.swap(DeadThreads);
++    }
++    for (auto& [T, Worker] : Dead) {
++      pthread_join(Worker, nullptr);
++      BindMonoHost(T->Owner);
++      DestroyGuestThread(T);
++    }
++    if (MonoExitRequested.load()) {
++      std::lock_guard<std::mutex> Lk(DeadLock);
++      if (DeadThreads.empty()) {
++        const unsigned Live = lkd_mono_live_windows();
++        fprintf(stderr, "[mono] shutdown live_windows=%u\n", Live);
++        if (Live) ExitProcess(125);
++        ExitProcess(lkd_mono_exit_code());
++      }
++    }
++  }
++}
++#endif
+ void ReapDeadThreads() {
++#ifdef LKD_MONO_PROCESS
++  return; // the dedicated reaper owns joins, including the root worker
++#endif
+   std::vector<std::pair<GuestThread*, pthread_t>> Dead;
+   {
+     std::lock_guard<std::mutex> Lk(DeadLock);
+@@ -153,7 +215,7 @@
+   }
+   for (auto& [T, Host] : Dead) {
+     pthread_join(Host, nullptr); // the thread is past pthread_exit or about to be: returns at once
+-    G->CTX->DestroyThread(T->State);
++    T->Owner->CTX->DestroyThread(T->State);
+     if (T->CallRetAlloc) {
+       ::munmap(T->CallRetAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_HOST_PAGE_SIZE);
+     }
+@@ -164,6 +226,10 @@
+ [[noreturn]] void EndGuestThread(GuestThread* T) {
+   pthread_t Host;
+   {
++    MONO_TASK_GUARD;
++#ifdef LKD_MONO_PROCESS
++    lkd_task_set_engine_data(T->Task, nullptr);
++#endif
+     std::lock_guard<std::mutex> Lk(G->ThreadsLock);
+     std::erase(G->Threads, T);
+     Host = T->PThread;
+@@ -171,14 +237,33 @@
+   }
+   int Status = 0;
+   G->Signals->UnregisterThread(T);
+-  if (lkd_task_release(T->Task, &Status)) {
+-    ExitProcess(Status);
+-  }
++#ifdef LKD_MONO_PROCESS
++  // Publish exits in the same order as task release, so shutdown cannot
++  // overtake an earlier worker that has not been queued for joining.
++  std::unique_lock<std::mutex> ExitLock(DeadLock);
++#endif
++  const bool Last = lkd_task_release(T->Task, &Status);
++#ifndef LKD_MONO_PROCESS
++  if (Last) ExitProcess(Status);
++#endif
+   // The main guest thread is joined by RunWithLkd itself; every other thread is reaped by a later thread creation.
++#ifdef LKD_MONO_PROCESS
++  if (Host) {
++#else
+   if (!T->IsMain && Host) {
++#endif
++#ifndef LKD_MONO_PROCESS
+     std::lock_guard<std::mutex> Lk(DeadLock);
++#endif
+     DeadThreads.emplace_back(T, Host);
+-  }
++#ifdef LKD_MONO_PROCESS
++    if (Last) MonoExitRequested.store(true);
++    DeadChanged.notify_one();
++#endif
++  }
++#ifdef LKD_MONO_PROCESS
++  ExitLock.unlock();
++#endif
+   pthread_exit(nullptr);
+ }
+ 
+@@ -205,14 +290,22 @@
+ }
+ 
+ void Kick(lkd_task* t) {
++  MONO_TASK_GUARD;
+   auto* T = GT(t);
+   if (!T || T == CurrentGuestThread) return;
++#ifdef LKD_MONO_PROCESS
++  std::lock_guard<std::mutex> TargetLock(T->Owner->ThreadsLock);
++#endif
+   pthread_t P = T->PThread;
+   if (!P) return;
+   T->KickRequested.store(true);
+   pthread_kill(P, KickSignal);
+   KickEpoch.fetch_add(1);
++#ifdef LKD_MONO_PROCESS
++  os_sync_wake_by_address_all(&KickEpoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++#else
+   os_sync_wake_by_address_any(&KickEpoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++#endif
+ }
+ 
+ // ---- supervisor watchdog (machine safety) ----
+@@ -249,12 +342,6 @@
+ // process frozen by an engine lock held forever (ELDEN RING's world loading) still writes its dump.
+ extern "C" int fexdarwin_lkd_vma_describe_nowait(lkd_task* t, uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot,
+                                                  uint64_t* off, char* name, unsigned long name_len);
+-
+-static bool ReadGuest(uint64_t Gva, void* Out, size_t Len) {
+-  mach_vm_size_t Got = 0;
+-  return mach_vm_read_overwrite(mach_task_self(), FEXCore::GuestBase + Gva, Len, reinterpret_cast<mach_vm_address_t>(Out), &Got) ==
+-           KERN_SUCCESS && Got == Len;
+-}
+ 
+ static void DescribeCode(FILE* F, lkd_task* Task, uint64_t V) {
+   uint64_t S, E, Off;
+@@ -363,7 +450,10 @@
+   DumpThreads(Dir, ++Seq);
+ }
+ 
+-void* SupervisorWatchThread(void*) {
++void* SupervisorWatchThread(void* Owner) {
++#ifdef LKD_MONO_PROCESS
++  G = static_cast<Host*>(Owner);
++#endif
+   pthread_setname_np("fexdarwin-supervisor-watch");
+   const char* E = getenv("FEXDARWIN_SUPERVISOR_PID");
+   const pid_t Sup = E ? static_cast<pid_t>(strtol(E, nullptr, 10)) : 0;
+@@ -371,7 +461,13 @@
+   // about 460). 200000 is far above that and far below what panicked the Mac (177 million entries in total).
+   constexpr uint64_t MaxRegions = 200000;
+   for (unsigned Tick = 0;; ++Tick) {
++#ifdef LKD_MONO_PROCESS
++    if (static_cast<Host*>(Owner)->StopHelpers.load()) return nullptr;
++#endif
+     usleep(getenv("FEXDARWIN_REGION_LOG") ? 50 * 1000 : 500 * 1000);
++#ifdef LKD_MONO_PROCESS
++    BindMonoHost(static_cast<Host*>(Owner));
++#endif
+     MaybeDumpThreads();
+     static const bool LogRegions = getenv("FEXDARWIN_REGION_LOG") != nullptr;
+     if (LogRegions || (Tick & 3) == 0) {
+@@ -400,19 +496,37 @@
+ }
+ void StartSupervisorWatch() {
+   pthread_t W;
+-  if (pthread_create(&W, nullptr, SupervisorWatchThread, nullptr) == 0) pthread_detach(W);
++  if (pthread_create(&W, nullptr, SupervisorWatchThread, G) == 0) {
++#ifdef LKD_MONO_PROCESS
++    G->WatchHelper = W;
++#else
++    pthread_detach(W);
++#endif
++  }
+ }
+ 
+ void* KickRetryThread(void*);
+ void StartKickRetryThread() {
+   pthread_t Retry;
+-  if (pthread_create(&Retry, nullptr, KickRetryThread, nullptr) == 0) pthread_detach(Retry);
+-}
+-
+-void* KickRetryThread(void*) {
++  if (pthread_create(&Retry, nullptr, KickRetryThread, G) == 0) {
++#ifdef LKD_MONO_PROCESS
++    G->KickHelper = Retry;
++#else
++    pthread_detach(Retry);
++#endif
++  }
++}
++
++void* KickRetryThread(void* Owner) {
++#ifdef LKD_MONO_PROCESS
++  G = static_cast<Host*>(Owner);
++#endif
+   pthread_setname_np("lkd-kick-retry");
+   uint32_t Seen = 0;
+   for (;;) {
++#ifdef LKD_MONO_PROCESS
++    if (G->StopHelpers.load()) return nullptr;
++#endif
+     const uint32_t E = KickEpoch.load();
+     if (E == Seen) {
+       os_sync_wait_on_address(&KickEpoch, E, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+@@ -437,19 +551,73 @@
+ // ---- threads ----
+ void* SpawnedThreadMain(void* P) {
+   auto* T = static_cast<GuestThread*>(P);
++#ifdef LKD_MONO_PROCESS
++  if (T->ReplacedImage) {
++    T->ExecReady.acquire();
++  }
++#endif
+   lkd_set_current(T->Task);
+   RunGuestThread(T);
+   return nullptr;
+ }
+ 
++#ifdef LKD_MONO_PROCESS
++// A separate context/code cache is required: its dispatcher embeds this domain's base.
++GuestThread* CreateMonoChild(lkd_task* Child, GuestThread* Parent, bool Exec = false) {
++  struct RestoreDomain {
++    GuestThread* Parent;
++    bool Exec;
++    ~RestoreDomain() {
++      if (Exec) BindMonoHost(Parent->Owner);
++      else ActivateGuestDomain(Parent);
++    }
++  } Restore {Parent, Exec};
++  Host* ParentHost = G;
++  auto* ChildHost = new Host();
++  ChildHost->Opt = ParentHost->Opt;
++  ChildHost->Features = ParentHost->Features;
++  ChildHost->HeldMm = lkd_mono_hold_mm(Child);
++  ChildHost->Pid = getpid(); // host identity is never replaced by a guest pid
++  G = ChildHost;
++  lkd_set_current(Child);
++  lkd_mono_activate_task(Child);
++  ChildHost->DomainBase.store(lkd_guest_base);
++  ChildHost->DomainSize.store(lkd_guest_size);
++  BindMonoHost(ChildHost);
++  LkdStackTop = lkd_guest_size - (64ULL << 20);
++  ChildHost->CTX = FEXCore::Context::Context::CreateNewContext(ChildHost->Features);
++  ChildHost->Syscalls = std::make_unique<DarwinSyscallHandler>();
++  ChildHost->Signals = std::make_unique<DarwinSignalDelegator>();
++  ChildHost->CTX->SetSignalDelegator(ChildHost->Signals.get());
++  ChildHost->CTX->SetSyscallHandler(ChildHost->Syscalls.get());
++  if (!ChildHost->CTX->InitCore()) { DestroyMonoDomain(ChildHost); return nullptr; }
++  ChildHost->Signals->Install();
++  auto* C = CreateGuestThread(Exec ? nullptr : Parent);
++  if (!C) { DestroyMonoDomain(ChildHost); return nullptr; }
++  // One helper per mm/context, joined before its domain is reclaimed.
++  StartKickRetryThread();
++  fprintf(stderr, "[mono] guest pid=%d host pid=%d base=%#llx size=%#llx\n",
++          lkd_task_tid(Child), getpid(), (unsigned long long)lkd_guest_base,
++          (unsigned long long)lkd_guest_size);
++  return C;
++}
++#endif
++
+ int SpawnThread(lkd_task* Child, const lkd_regs* Start) {
+   GuestThread* Parent = CurrentGuestThread;
+   ReapDeadThreads(); // first: the threads that ended give their host memory back to this one
++#ifdef LKD_MONO_PROCESS
++  void* ChildMm = lkd_mono_hold_mm(Child);
++  const bool Shared = ChildMm == Parent->Owner->HeldMm;
++  lkd_mono_drop_mm(ChildMm);
++  auto* C = Shared ? CreateGuestThread(Parent) : CreateMonoChild(Child, Parent);
++#else
+   auto* C = CreateGuestThread(Parent);
++#endif
+   if (!C) return -LX_EAGAIN;
+   C->Task = Child;
+   C->Tid = lkd_task_tid(Child);
+-  lkd_task_set_engine_data(Child, C);
++  { MONO_TASK_GUARD; lkd_task_set_engine_data(Child, C); }
+   auto& St = C->State->CurrentFrame->State;
+   St.gregs[X::REG_R15] = Start->r15; St.gregs[X::REG_R14] = Start->r14; St.gregs[X::REG_R13] = Start->r13; St.gregs[X::REG_R12] = Start->r12;
+   St.gregs[X::REG_RBP] = Start->rbp; St.gregs[X::REG_RBX] = Start->rbx; St.gregs[X::REG_R11] = Start->r11; St.gregs[X::REG_R10] = Start->r10;
+@@ -460,14 +628,26 @@
+   C->StartRax = Start->rax;
+   C->StartFsBase = Start->fs_base;
+   St.gs_cached = Start->gs_base;
++#ifdef LKD_MONO_PROCESS
++  // Test-only admission failure after cloning the mm/context, before starting it.
++  if (getenv("FEXDARWIN_MONO_TEST_FAIL_SPAWN")) {
++    { MONO_TASK_GUARD; lkd_task_set_engine_data(Child, nullptr); }
++    DestroyGuestThread(C);
++    return -LX_EAGAIN;
++  }
++#endif
+   pthread_attr_t Attr;
+   pthread_attr_init(&Attr);
+   pthread_attr_setstacksize(&Attr, 8 << 20);
+-  const int E = pthread_create(&C->PThread, &Attr, SpawnedThreadMain, C);
++  pthread_t Worker;
++  const int E = pthread_create(&Worker, &Attr, SpawnedThreadMain, C);
++#ifndef LKD_MONO_PROCESS
++  C->PThread = Worker;
++#endif
+   pthread_attr_destroy(&Attr);
+   if (E != 0) {
+     // LKD drops the task on this error: forget it and free what was made for it.
+-    lkd_task_set_engine_data(Child, nullptr);
++    { MONO_TASK_GUARD; lkd_task_set_engine_data(Child, nullptr); }
+     DestroyGuestThread(C);
+     return -LX_EAGAIN;
+   }
+@@ -478,6 +658,11 @@
+   // [any] in the LKD contract: also called from LKD's own host threads (the mm service thread that performs a tracer's
+   // POKE). Without a guest thread, FEX's deferred-signal guard falls back to masking host signals.
+   GuestThread* T = CurrentGuestThread;
++#ifdef LKD_MONO_PROCESS
++  // During exec commit the new empty mm has no context yet.
++  if (G->DomainBase.load() != lkd_guest_base) return;
++  if (T && T->Owner != G) T = nullptr;
++#endif
+   HitchLog::Scope Timed(HitchLog::Kind::Invalidate, Len);
+   G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Len);
+ }
+@@ -574,14 +759,15 @@
+ 
+ // execve after the point of no return: LKD has already torn down the address space and the other threads. Load the new
+ // image in this host process and give the thread the register state of a fresh Linux process.
+-int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
++int LoadExecImage(GuestThread* T, const struct lkd_exec_image* Img) {
+   HitchLog::LogProfileNow("exec");
+-  auto* T = GT(t);
+   auto* Th = T->State;
+   // Nothing translated from the old image may run again.
+   G->Signals->InvalidateGuestCodeRange(Th, 0, 1ULL << 47);
++#ifndef LKD_MONO_PROCESS
+   CodeValidation::Reset();
+   GuardedLoadPatch::Reset();
++#endif
+ 
+   LkdLoadRequest Req;
+   Req.GuestPath = Img->guest_path;
+@@ -610,6 +796,66 @@
+   T->SyscallSetsRip = true;
+   return 0;
+ }
++
++int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
++  auto* Old = GT(t);
++#ifdef LKD_MONO_PROCESS
++  void* Mm = lkd_mono_hold_mm(t);
++  const bool Detached = Mm != Old->Owner->HeldMm;
++  lkd_mono_drop_mm(Mm);
++  if (Detached) {
++    auto* Next = CreateMonoChild(t, Old, true);
++    if (!Next) return -LX_EAGAIN;
++    Next->Task = t;
++    Next->Tid = lkd_task_tid(t);
++    Next->ReplacedImage = true;
++    Next->InLkd.store(true);
++    ActivateGuestDomain(Next);
++    const int Loaded = LoadExecImage(Next, Img);
++    pthread_t Worker;
++    int Error = Loaded;
++    if (Loaded == 0) {
++      pthread_attr_t Attr;
++      pthread_attr_init(&Attr);
++      pthread_attr_setstacksize(&Attr, 8 << 20);
++      Error = pthread_create(&Worker, &Attr, SpawnedThreadMain, Next) == 0 ? 0 : -LX_EAGAIN;
++      pthread_attr_destroy(&Attr);
++    }
++    if (Error < 0) {
++      DestroyGuestThread(Next);
++      BindMonoHost(Old->Owner);
++      return Error;
++    }
++    {
++      MONO_TASK_GUARD;
++      lkd_task_set_engine_data(t, Next);
++      CurrentGuestThread = Next; // ptrace exec stops inspect the new frame
++    }
++    Old->ExecSuccessor = Next;
++    return 0;
++  }
++#endif
++  return LoadExecImage(Old, Img);
++}
++
++#ifdef LKD_MONO_PROCESS
++[[noreturn]] void RetireExecWorker(GuestThread* Old) {
++  auto* Next = Old->ExecSuccessor;
++  BindMonoHost(Old->Owner);
++  {
++    std::lock_guard<std::mutex> Lock(G->ThreadsLock);
++    std::erase(G->Threads, Old);
++  }
++  G->Signals->UnregisterThread(Old);
++  {
++    std::lock_guard<std::mutex> Lock(DeadLock);
++    DeadThreads.emplace_back(Old, Old->PThread);
++    Next->ExecReady.release();
++    DeadChanged.notify_one();
++  }
++  pthread_exit(nullptr);
++}
++#endif
+ 
+ // Host fork keeps only the calling thread: hold the engine locks across it so the child never inherits one in use.
+ void ForkPrepare(lkd_task* t) {
+@@ -699,6 +945,16 @@
+   .sud_shortcut = SudShortcut,
+ };
+ } // namespace
++#ifdef LKD_MONO_PROCESS
++void DestroyMonoDomain(Host* Owner) { DestroyMonoDomainImpl(Owner); }
++#endif
++#ifdef LKD_MONO_PROCESS
++void ResumeExecGuest(GuestThread* T) {
++  if (T->ExitAfterExec) EndGuestThread(T);
++  DeliverPendingSignals(T);
++  T->InLkd.store(false);
++}
++#endif
+ 
+ extern "C" uint64_t fexdarwin_kick_safepoint(GuestThread* T) {
+   T->InLkd.store(true);
+@@ -733,6 +989,11 @@
+     snprintf(B, sizeof B, "%d", static_cast<int>(getpid()));
+     setenv("FEXDARWIN_SUPERVISOR_PID", B, 1);
+   }
++#ifdef LKD_MONO_PROCESS
++  pthread_t Reaper;
++  if (pthread_create(&Reaper, nullptr, MonoReaper, nullptr) != 0) return -LX_EAGAIN;
++  pthread_detach(Reaper);
++#endif
+   StartSupervisorWatch(); // the first process watches itself only through the region guard (kill(self) succeeds)
+   StartKickRetryThread();
+   // A host pipe or socket the engine keeps must never kill the runtime; LKD sets F_SETNOSIGPIPE on guest ones.
+@@ -760,6 +1021,13 @@
+     HitchLog::NoteSyscall(T, Rq.nr, HitchLog::NowNs() - T0);
+     if (D == LKD_RETURN && Rax == -2) HitchLog::NoteMissingPath(Rq.nr, Rq.a);
+   }
++#ifdef LKD_MONO_PROCESS
++  if (T->ExecSuccessor) {
++    auto* Next = T->ExecSuccessor;
++    Next->ExitAfterExec = D == LKD_EXIT_THREAD || D == LKD_EXIT_GROUP;
++    RetireExecWorker(T);
++  }
++#endif
+   switch (D) {
+   case LKD_RETURN: St.gregs[X::REG_RAX] = static_cast<uint64_t>(Rax); break;
+   case LKD_CONTEXT_REPLACED: break;
+diff --git a/fexdarwin/src/LkdLoader.cpp b/fexdarwin/src/LkdLoader.cpp
+index 10771bf..739aa96 100644
+--- a/fexdarwin/src/LkdLoader.cpp
++++ b/fexdarwin/src/LkdLoader.cpp
+@@ -17,6 +17,9 @@
+ 
+ namespace X = FEXCore::X86State;
+ 
++#ifdef LKD_MONO_PROCESS
++thread_local
++#endif
+ uint64_t LkdStackTop = 0x3fff'fffe'0000ULL;
+ 
+ // Kernel-internal call of LKD (src/lkd/src/include/lkd_internal.h): runs a syscall handler without the task
+@@ -160,7 +163,13 @@ bool LkdLoadProgram(GuestThread* GT, const LkdLoadRequest& Req, std::string* Err
+ 
+   Loader::Image Exe, Interp;
+   // ELF_ET_DYN_BASE of x86-64 Linux (2/3 of TASK_SIZE).
+-  if (!L.Map(Req.GuestPath, 0x5555'5555'4000ULL, &Exe)) { *Err = L.Err; return false; }
++  if (!L.Map(Req.GuestPath,
++#ifdef LKD_MONO_PROCESS
++             LkdStackTop / 2,
++#else
++             0x5555'5555'4000ULL,
++#endif
++             &Exe)) { *Err = L.Err; return false; }
+   uint64_t Entry = Exe.Entry, InterpBase = 0;
+   if (!Exe.Interp.empty()) {
+     // The interpreter goes where a plain mmap puts it (top-down below the mmap base), as load_elf_interp does.
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -70,7 +70,18 @@
+   pthread_attr_t Attr;
+   pthread_attr_init(&Attr);
+   pthread_attr_setstacksize(&Attr, 8 << 20);
++#ifdef LKD_MONO_PROCESS
++  struct Start { FEXCore::Threads::ThreadFunc Func; void* Arg; Host* Owner; };
++  auto* S = new Start {Func, Arg, G};
++  pthread_create(&W->T, &Attr, +[](void* P) -> void* {
++    auto S = *static_cast<Start*>(P);
++    delete static_cast<Start*>(P);
++    BindMonoHost(S.Owner);
++    return S.Func(S.Arg);
++  }, S);
++#else
+   pthread_create(&W->T, &Attr, Func, Arg);
++#endif
+   pthread_attr_destroy(&Attr);
+   return W;
+ }
+@@ -244,12 +255,22 @@
+     }
+     Cfg.guest_window_base = Base;
+     Cfg.guest_window_bytes = Top - Base;
+-    // FEXDARWIN_GUEST_SIZE=<bytes> (diagnostics): a smaller window, so that its end is not the
+-    // top of the host address space and an access past it could reach host memory.
++#ifdef LKD_MONO_PROCESS
++    Cfg.guest_window_bytes = 16ULL << 30;
++    if (const char* S = getenv("FEXDARWIN_MONO_WINDOW_SIZE"); S && *S)
++      Cfg.guest_window_bytes = strtoull(S, nullptr, 0);
++#endif
++    // J1.6 diagnostics also exercise the bounds in mono mode.
+     if (const char* GS = getenv("FEXDARWIN_GUEST_SIZE"); GS && *GS) {
+       const uint64_t Want = strtoull(GS, nullptr, 0);
+-      if (Want && Want < Cfg.guest_window_bytes) Cfg.guest_window_bytes = Want;
+-    }
++      if (Want && Want < Top - Base) Cfg.guest_window_bytes = Want;
++    }
++#ifdef LKD_MONO_PROCESS
++    if (Cfg.guest_window_bytes < (128ULL << 20) || Cfg.guest_window_bytes > Top - Base ||
++        (Cfg.guest_window_bytes & 0x3fff)) {
++      fprintf(stderr, "[mono] invalid guest window size\n"); return 2;
++    }
++#endif
+   }
+   if (int E = lkd_init_config(&Cfg); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init_config failed %d\n", E); return 70; }
+   if (int E = LkdSetup(); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init failed %d\n", E); return 70; }
+@@ -303,8 +324,15 @@
+   }
+   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
+   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
++#ifdef LKD_MONO_PROCESS
++  G->HeldMm = lkd_mono_hold_mm(Task);
++  G->DomainBase.store(lkd_guest_base);
++  G->DomainSize.store(lkd_guest_size);
++  BindMonoHost(G);
++#else
+   FEXCore::GuestBase = lkd_guest_base;
+   FEXCore::GuestSize = lkd_guest_size;
++#endif
+   LkdStackTop = Cfg.guest_window_bytes - (64ULL << 20);
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] LKD mode, guest root %s, guest base %#llx\n", Cfg.guest_root, (unsigned long long)lkd_guest_base);
+ 
+@@ -341,8 +369,10 @@
+   pthread_attr_setstacksize(&Attr, 256ULL << 20);
+   pthread_t Th;
+   if (pthread_create(&Th, &Attr, GuestThreadEntry, Main) != 0) { fprintf(stderr, "[fexdarwin] pthread_create failed\n"); return 70; }
++#ifndef LKD_MONO_PROCESS
+   Main->PThread = Th;
+   pthread_join(Th, nullptr);
++#endif
+   // The guest main thread ended with exit() while other threads live on: Linux keeps the process running. The process
+   // ends when the last thread is released (ExitProcess from that thread).
+   for (;;) pause();
+@@ -385,6 +415,10 @@
+   }
+ 
+   auto T0 = std::chrono::steady_clock::now();
++#ifdef LKD_MONO_PROCESS
++  if (!LkdEnabled()) { fprintf(stderr, "[mono] prototype requires FEXDARWIN_LKD=1\n"); return 2; }
++  Opt.SmcMode = "full"; // independent contexts validate their own code, no shared mtrack policy
++#endif
+   G = new Host();
+   G->Opt = Opt;
+   G->Pid = getpid();
+diff --git a/lkd/CMakeLists.txt b/lkd/CMakeLists.txt
+index e4d6524..6964e7e 100644
+--- a/lkd/CMakeLists.txt
++++ b/lkd/CMakeLists.txt
+@@ -3,6 +3,14 @@
+ # Do not edit this file; write a request in docs/requests/ instead.
+ cmake_minimum_required(VERSION 3.20)
+ project(lkd C)
++option(LKD_PROCESS_AUDIT "Log host fork and guest exec topology without argv/env data" OFF)
++if(LKD_PROCESS_AUDIT)
++  add_compile_definitions(LKD_PROCESS_AUDIT=1)
++endif()
++option(LKD_MONO_PROCESS "Experimental single-host-process backend (one guest thread per process)" OFF)
++if(LKD_MONO_PROCESS)
++  add_compile_definitions(LKD_MONO_PROCESS=1)
++endif()
+ 
+ if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+   message(WARNING "LKD targets arm64 macOS; other hosts are not supported")
+diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -34,10 +34,52 @@
+  * lkd_guest_base + g. The mm module reserves the window and sets lkd_guest_base in lkd_init().
+  * Unit tests that use host memory as guest memory leave it at 0 (guest pointer == host pointer).
+  * Written once before the first guest instruction runs, read-only afterwards. */
+-extern uint64_t lkd_guest_base;
+-extern uint64_t lkd_guest_size;
+-
+-static inline void *lkd_g2h(uint64_t gva) { return (void *)(uintptr_t)(lkd_guest_size && gva >= lkd_guest_size ? 0 : lkd_guest_base + gva); }
++#ifdef LKD_MONO_PROCESS
++#define LKD_DOMAIN_LOCAL __thread /* POD TLS shared by the C kernel and C++ engine */
++#else
++#define LKD_DOMAIN_LOCAL
++#endif
++extern LKD_DOMAIN_LOCAL uint64_t lkd_guest_base;
++extern LKD_DOMAIN_LOCAL uint64_t lkd_guest_size;
++#ifdef LKD_MONO_PROCESS
++extern LKD_DOMAIN_LOCAL const int64_t *lkd_guest_slot_table;
++extern LKD_DOMAIN_LOCAL unsigned lkd_guest_slot_shift;
++
++static inline int64_t lkd_guest_slot_delta(uint64_t gva)
++{
++    if (gva >> 47) return 0;
++    return __atomic_load_n(lkd_guest_slot_table + (gva >> lkd_guest_slot_shift), __ATOMIC_ACQUIRE);
++}
++
++struct lkd_task;
++/* Bind this host thread to the task's memory domain before executing or accessing it. */
++void lkd_mono_activate_task(struct lkd_task *task);
++int lkd_mono_exit_code(void);
++void *lkd_mono_hold_mm(struct lkd_task *task);
++void lkd_mono_drop_mm(void *mm);
++unsigned lkd_mono_live_windows(void);
++#endif
++
++static inline int lkd_domain_active(void)
++{
++#ifdef LKD_MONO_PROCESS
++    return lkd_guest_size != 0 || lkd_guest_slot_table != NULL;
++#else
++    return 1;
++#endif
++}
++
++static inline void *lkd_g2h(uint64_t gva)
++{
++    if (!lkd_domain_active()) return NULL;
++#ifdef LKD_MONO_PROCESS
++    if (lkd_guest_slot_table) {
++        int64_t delta = lkd_guest_slot_delta(gva);
++        return (void *)(uintptr_t)(delta ? gva + delta : 0);
++    }
++#endif
++    return (void *)(uintptr_t)(lkd_guest_size && gva >= lkd_guest_size ? 0 : lkd_guest_base + gva);
++}
+ static inline uint64_t lkd_h2g(const void *hva) { return (uint64_t)(uintptr_t)hva - lkd_guest_base; }
+ 
+ /* Fault-safe copies between guest and kernel memory. ANY thread, takes only a leaf lock briefly
+diff --git a/lkd/src/core/hooks.c b/lkd/src/core/hooks.c
+index 20634b3..1645be8 100644
+--- a/lkd/src/core/hooks.c
++++ b/lkd/src/core/hooks.c
+@@ -69,6 +69,9 @@ void lkd_fork_finish(lkd_task *t, pid_t host_child)
+ 
+ pid_t lkd_fork_host(lkd_task *t, uint64_t clone_flags)
+ {
++#ifdef LKD_MONO_PROCESS
++    return -LX_ENOSYS;
++#else
+     int e = lkd_fork_prepare(t, clone_flags);
+     if (e < 0) return e;
+     pid_t p = fork();
+@@ -78,7 +81,12 @@ pid_t lkd_fork_host(lkd_task *t, uint64_t clone_flags)
+         return (pid_t)err;
+     }
+     lkd_fork_finish(t, p);
++#ifdef LKD_PROCESS_AUDIT
++    if (p > 0) lkd_log("process-audit host-fork parent_host=%d child_host=%d caller_tid=%d",
++                       getpid(), p, t ? t->tid : -1);
++#endif
+     return p;
++#endif
+ }
+ 
+ void lkd_fork_reinit_mutex(pthread_mutex_t *m, int recursive)
+diff --git a/lkd/src/core/usermem.c b/lkd/src/core/usermem.c
+--- a/lkd/src/core/usermem.c
++++ b/lkd/src/core/usermem.c
+@@ -18,8 +18,12 @@
+ #include "lkd_internal.h"
+ #include "mm.h"
+ 
+-uint64_t lkd_guest_base;
+-uint64_t lkd_guest_size;
++LKD_DOMAIN_LOCAL uint64_t lkd_guest_base;
++LKD_DOMAIN_LOCAL uint64_t lkd_guest_size;
++#ifdef LKD_MONO_PROCESS
++LKD_DOMAIN_LOCAL const int64_t *lkd_guest_slot_table;
++LKD_DOMAIN_LOCAL unsigned lkd_guest_slot_shift;
++#endif
+ 
+ #define LKD_USER_TOP 0x800000000000ull /* guest addresses are 47-bit */
+ 
+@@ -158,7 +162,20 @@
+ 
+ static inline int range_ok(uint64_t gva, size_t n)
+ {
++    if (!lkd_domain_active()) return 0;
++#ifdef LKD_MONO_PROCESS
++    if (lkd_guest_slot_table) {
++        if (!n || gva >= LKD_USER_TOP || n > LKD_USER_TOP - gva) return 0;
++        int64_t delta = lkd_guest_slot_delta(gva);
++        if (!delta) return 0;
++        unsigned shift = lkd_guest_slot_shift;
++        for (uint64_t slot = (gva >> shift) + 1; slot <= (gva + n - 1) >> shift; ++slot) {
++            if (lkd_guest_slot_delta(slot << shift) != delta) return 0;
++        }
++        return 1;
++    }
++#endif
+     uint64_t limit = lkd_guest_size ? lkd_guest_size : LKD_USER_TOP;
+     return gva < limit && n <= limit - gva;
+ }
+ 
+diff --git a/lkd/src/include/mm.h b/lkd/src/include/mm.h
+index e186a30..0f487da 100644
+--- a/lkd/src/include/mm.h
++++ b/lkd/src/include/mm.h
+@@ -54,6 +54,11 @@ void lkd_mm_put(lkd_mm *mm);
+ lkd_mm *lkd_mm_clone(lkd_mm *parent, uint64_t clone_flags);
+ uint64_t lkd_mm_identity(const lkd_mm *mm);  /* unique per address space within the family (futex keys) */
+ /* Exec: unmap everything except the window reservation, reset brk, VMA table empty. */
++#ifdef LKD_MONO_PROCESS
++void lkd_mm_mark_shared_process(lkd_mm *mm);
++int lkd_mm_needs_exec_detach(lkd_mm *mm);
++lkd_mm *lkd_mm_new_exec(void);
++#endif
+ void lkd_mm_reset_for_exec(lkd_mm *mm);
+ 
+ /* ---- Mapping (used by the mmap syscalls and by the engine's ELF loader / exec) ------------------ */
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+index b597185..07c93fb 100644
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -166,13 +166,20 @@ lkd_mm *lkd_mm_create(void)
+     lkd_mm *mm = calloc(1, sizeof *mm);
+     if (!mm) { errno = ENOMEM; return NULL; }
+     atomic_init(&mm->refs, 1);
++#ifdef LKD_MONO_PROCESS
++    atomic_init(&mm->shared_across_processes, 0);
++#endif
+     pthread_mutex_init(&mm->lock, NULL);
+     atomic_init(&mm->vlock.w, 0);
+     vt_init(&mm->vt, mm_win.g_lo);
+     mm->identity = new_identity();
+     mm->mmap_base = default_mmap_base();
+     mm_win.owner = mm;
++#ifdef LKD_MONO_PROCESS
++    mm->window = mm_mono_window();
++#else
+     if (!mm_win.identity) mm_remote_start();
++#endif
+     return mm;
+ }
+ 
+@@ -184,18 +191,30 @@ lkd_mm *lkd_mm_get(lkd_mm *mm)
+ 
+ static void mm_destroy(lkd_mm *mm)
+ {
++#ifdef LKD_MONO_PROCESS
++    /* Error cleanup can run on the parent's worker, not the mm's worker. */
++    struct mm_window *saved_window = mm_mono_window();
++    mm_mono_select(mm->window);
++#endif
+     struct mm_inval iv = { 0 };
+     mm_lock(mm);
+     mm_unmap_locked(mm, mm_win.g_lo, mm_win.g_hi, &iv);
+     mm_unlock(mm);
+     mm_inval_flush(&iv);
+     if (mm_win.owner == mm) {
++#ifndef LKD_MONO_PROCESS
+         mm_remote_stop();
++#endif
+         mm_win.owner = NULL;
+     }
+     pthread_mutex_destroy(&mm->lock);
+     free(mm->vt.views);
+     free(mm);
++#ifdef LKD_MONO_PROCESS
++    struct mm_window *dead_window = mm_mono_window();
++    mm_mono_select(saved_window == dead_window ? NULL : saved_window);
++    mm_mono_window_free(dead_window);
++#endif
+ }
+ 
+ void lkd_mm_put(lkd_mm *mm)
+@@ -207,7 +226,9 @@ void lkd_mm_put(lkd_mm *mm)
+  * copy-on-write copy of this object, re-identified by lkd_mm_fork_child; the reference is the child's. */
+ lkd_mm *lkd_mm_clone(lkd_mm *parent, uint64_t clone_flags)
+ {
+-    (void)clone_flags;
++#ifdef LKD_MONO_PROCESS
++    if (!(clone_flags & LX_CLONE_VM)) return mm_mono_clone(parent);
++#endif
+     return lkd_mm_get(parent);
+ }
+ 
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index 4d35509..7983861 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -222,7 +222,14 @@ static inline void mrw_wrunlock(mm_rwlock *l)
+ 
+ #define MM_GUARD_GEN_SLOTS 65536u /* hashed by host page: few collisions between the pages a game protects and its hot guarded ones */
+ 
++struct mm_window;
+ struct lkd_mm {
++#ifdef LKD_MONO_PROCESS
++    _Atomic int shared_across_processes;
++#endif
++#ifdef LKD_MONO_PROCESS
++    struct mm_window *window;
++#endif
+     _Atomic int refs;
+     pthread_mutex_t lock;        /* mmap_lock, LKD_RANK_MM */
+     mm_rwlock vlock;             /* VMA leaf lock, LKD_RANK_VMA: tree readers vs writers */
+@@ -257,8 +264,23 @@ struct mm_window {
+     int identity;
+     int reserved;
+     lkd_mm *owner;               /* the live address space (at most one) */
++#ifdef LKD_MONO_PROCESS
++    int heap_owned;
++    _Atomic uint64_t *watch_bits;
++    uint64_t watch_bytes;
++    pthread_mutex_t watch_lock;
++    int watch_ready;
++#endif
+ };
++#ifdef LKD_MONO_PROCESS
++struct mm_window *mm_mono_window(void);
++void mm_mono_select(struct mm_window *window);
++#define mm_win (*mm_mono_window())
++lkd_mm *mm_mono_clone(lkd_mm *parent);
++void mm_mono_window_free(struct mm_window *w);
++#else
+ extern struct mm_window mm_win;
++#endif
+ 
+ /* Collected JIT invalidations, issued after the locks are dropped. */
+ #define MM_INVAL_MAX 32
+diff --git a/lkd/src/mm/mono.c b/lkd/src/mm/mono.c
+new file mode 100644
+index 0000000..6e75bde
+--- /dev/null
++++ b/lkd/src/mm/mono.c
+@@ -0,0 +1,124 @@
++/* Experimental single-host-process backend. Only compiled with LKD_MONO_PROCESS.
++ * Each private mm has a distinct host window. Fork clones metadata and remaps private
++ * host pages copy-on-write; it never calls host fork. Unsupported mappings fail closed. */
++#ifdef LKD_MONO_PROCESS
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <sys/mman.h>
++#include "mm_priv.h"
++
++static _Atomic unsigned domains = 1;
++#define MONO_MAX_DOMAINS 16u /* simultaneously retained domains */
++#define MONO_MAX_FORK_BYTES (64ull << 20)
++
++lkd_mm *mm_mono_clone(lkd_mm *parent)
++{
++    if (!parent) return NULL;
++    struct mm_window *saved = mm_mono_window();
++    if (saved != parent->window) { errno = ENOTSUP; return NULL; }
++    uint64_t total = 0;
++    mm_lock(parent);
++    for (mm_vma *v = vt_first(&parent->vt); v; v = vt_next(&parent->vt, v)) {
++        if (v->vflags & (VF_DONTFORK | VF_WIPEONFORK)) {
++            mm_unlock(parent); errno = ENOTSUP; return NULL;
++        }
++        if (v->end - v->start > MONO_MAX_FORK_BYTES - total) {
++            mm_unlock(parent); errno = ENOMEM; return NULL;
++        }
++        total += v->end - v->start;
++    }
++    if (atomic_fetch_add(&domains, 1) >= MONO_MAX_DOMAINS) {
++        atomic_fetch_sub(&domains, 1); mm_unlock(parent); errno = EAGAIN; return NULL;
++    }
++    struct mm_window *window = calloc(1, sizeof *window);
++    lkd_mm *child = NULL;
++    if (!window) goto fail;
++    window->heap_owned = 1;
++    mm_mono_select(window);
++    if (mm_window_reserve(saved->host_lo + saved->size, saved->size, 0) < 0) goto fail;
++    child = lkd_mm_create();
++    if (!child) goto fail;
++    child->start_brk = parent->start_brk;
++    child->brk = parent->brk;
++    child->start_stack = parent->start_stack;
++    child->mmap_base = parent->mmap_base;
++    for (mm_vma *v = vt_first(&parent->vt); v; v = vt_next(&parent->vt, v)) {
++        mm_vma *nv = mm_vma_clone(v);
++        if (!nv) goto fail;
++        nv->vflags &= ~(VF_LOCKED | VF_LOCKONFAULT);
++        vt_insert(&child->vt, nv);
++        uint64_t lo = HP_DOWN(v->start), hi = HP_UP(v->end);
++        mach_vm_address_t dest = window->host_lo + lo;
++        vm_prot_t cur, max;
++        kern_return_t k = mach_vm_remap(mach_task_self(), &dest, hi - lo, 0,
++            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), saved->host_lo + lo,
++            !(v->vflags & VF_SHARED) /* private COW, shared aliases stay shared */, &cur, &max, (v->vflags & VF_SHARED) ? VM_INHERIT_SHARE : VM_INHERIT_COPY);
++        if (k != KERN_SUCCESS) goto fail;
++    }
++    for (mm_vma *v = vt_first(&child->vt); v; v = vt_next(&child->vt, v))
++        mm_host_refresh(child, v->start, v->end);
++    mm_mono_select(saved);
++    mm_unlock(parent);
++    return child;
++fail:
++    if (child) {
++        lkd_mm_put(child); /* also frees its window and admission slot */
++        window = NULL;
++    }
++    if (window && window->reserved)
++        mach_vm_deallocate(mach_task_self(), window->host_lo, window->size);
++    /* Failed windows have no worker which could retain their binding. */
++    if (window && window->watch_bits) munmap((void *)window->watch_bits, window->watch_bytes);
++    if (window && window->watch_ready) pthread_mutex_destroy(&window->watch_lock);
++    free(window);
++    mm_mono_select(saved);
++    if (!child) atomic_fetch_sub(&domains, 1);
++    mm_unlock(parent);
++    errno = ENOMEM;
++    return NULL;
++}
++void lkd_mm_mark_shared_process(lkd_mm *mm)
++{
++    atomic_store(&mm->shared_across_processes, 1);
++}
++
++int lkd_mm_needs_exec_detach(lkd_mm *mm)
++{
++    return atomic_load(&mm->shared_across_processes);
++}
++
++lkd_mm *lkd_mm_new_exec(void)
++{
++    struct mm_window *saved = mm_mono_window();
++    if (atomic_fetch_add(&domains, 1) >= MONO_MAX_DOMAINS) {
++        atomic_fetch_sub(&domains, 1);
++        return NULL;
++    }
++    struct mm_window *window = calloc(1, sizeof *window);
++    if (!window) {
++        atomic_fetch_sub(&domains, 1);
++        return NULL;
++    }
++    window->heap_owned = 1;
++    mm_mono_select(window);
++    lkd_mm *mm = NULL;
++    if (mm_window_reserve(saved->host_lo + saved->size, saved->size, 0) == 0)
++        mm = lkd_mm_create();
++    mm_mono_select(saved);
++    if (!mm) mm_mono_window_free(window);
++    return mm;
++}
++
++unsigned lkd_mono_live_windows(void) { return atomic_load(&domains); }
++
++void mm_mono_window_free(struct mm_window *w)
++{
++    if (w->reserved && mach_vm_deallocate(mach_task_self(), w->host_lo, w->size) != KERN_SUCCESS)
++        abort(); /* never report a reclaimed window while it is still mapped */
++    if (w->watch_bits) munmap((void *)w->watch_bits, w->watch_bytes);
++    if (w->watch_ready) pthread_mutex_destroy(&w->watch_lock);
++    int heap = w->heap_owned;
++    if (heap) free(w); else memset(w, 0, sizeof *w);
++    atomic_fetch_sub(&domains, 1);
++}
++#endif
+diff --git a/lkd/src/mm/remote.c b/lkd/src/mm/remote.c
+index b23c6fa..72bb011 100644
+--- a/lkd/src/mm/remote.c
++++ b/lkd/src/mm/remote.c
+@@ -280,6 +280,10 @@ static int64_t resolve(int32_t pid)
+ {
+     lkd_task *t = lkd_current();
+     if (t && t->proc && t->proc->pid == pid) return 0;
++#ifdef LKD_MONO_PROCESS
++    /* A host pid no longer identifies an mm. Do not silently target the caller. */
++    return -LX_ENOSYS;
++#endif
+     lkd_proc_info *info = malloc(sizeof *info);
+     if (!info) return -LX_ENOMEM;
+     int r = lkd_proc_lookup(pid, info);
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+index bdc8e30..dd7220e 100644
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -33,10 +33,17 @@
+ #include "mm_priv.h"
+ #include "lkd_mm_watch.h"
+ 
++#ifdef LKD_MONO_PROCESS
++#define wbits (mm_win.watch_bits)
++#define wbits_bytes (mm_win.watch_bytes)
++#define wlk (mm_win.watch_lock)
++#define wlk_ready (mm_win.watch_ready)
++#else
+ static _Atomic uint64_t *wbits;
+ static uint64_t wbits_bytes;
+ static pthread_mutex_t wlk;
+ static int wlk_ready;
++#endif
+ 
+ static void wlk_init(void)
+ {
+diff --git a/lkd/src/mm/window.c b/lkd/src/mm/window.c
+index e51a4dc..3b8530a 100644
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -16,7 +16,26 @@
+ #include "mm_priv.h"
+ 
+ uint64_t mm_hps = 16384;
++#ifdef LKD_MONO_PROCESS
++static struct mm_window first_window;
++static _Thread_local struct mm_window *selected_window;
++struct mm_window *mm_mono_window(void) { return selected_window ? selected_window : &first_window; }
++void mm_mono_select(struct mm_window *w)
++{
++    if (!w) w = &first_window;
++    selected_window = w;
++    lkd_guest_base = w->identity ? 0 : w->host_lo;
++    lkd_guest_size = w->identity ? 0 : w->size;
++}
++void *lkd_mono_hold_mm(lkd_task *t) { return lkd_mm_get(mm_of(t)); }
++void lkd_mono_drop_mm(void *mm) { lkd_mm_put(mm); }
++void lkd_mono_activate_task(lkd_task *t)
++{
++    if (t && t->mm && t->mm->window) mm_mono_select(t->mm->window);
++}
++#else
+ struct mm_window mm_win;
++#endif
+ 
+ #define MACOS_USER_TOP 0x7ffffe000000ull /* measured, reports/fexcore-darwin-port.md */
+ 
+@@ -49,7 +68,9 @@ static int try_fixed(uint64_t base, uint64_t size)
+ int mm_window_reserve(uint64_t want, uint64_t size, int identity)
+ {
+     if (mm_win.reserved) return 0;
++#ifndef LKD_MONO_PROCESS
+     mm_hps = (uint64_t)getpagesize();
++#endif
+     size = HP_UP(size);
+     if (size < 64 * mm_hps) return -LX_EINVAL;
+     uint64_t base = 0;
+@@ -81,7 +102,10 @@ int mm_window_reserve(uint64_t want, uint64_t size, int identity)
+             if (mach_vm_map(mach_task_self(), &a, size, (1ull << 30) - 1, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0,
+                             FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) != KERN_SUCCESS)
+                 return -LX_ENOMEM;
+-            if (empty_range(a, size) != 0) return -LX_ENOMEM;
++            if (empty_range(a, size) != 0) {
++                mach_vm_deallocate(mach_task_self(), a, size);
++                return -LX_ENOMEM;
++            }
+             base = a;
+         }
+         if (want && base != want) lkd_log("mm: guest window wanted at 0x%llx, placed at 0x%llx",
+diff --git a/lkd/src/task/clone.c b/lkd/src/task/clone.c
+index ad743aa..6fca591 100644
+--- a/lkd/src/task/clone.c
++++ b/lkd/src/task/clone.c
+@@ -220,6 +220,9 @@ static int64_t clone_in_process(lkd_task *t, const struct kclone *k)
+     }
+     if (f & LX_CLONE_PARENT_SETTID) lkd_user_write(k->ptid, &id, sizeof id);
+     if (f & LX_CLONE_CHILD_SETTID) lkd_user_write(k->ctid, &id, sizeof id); /* same memory (CLONE_VM) */
++#ifdef LKD_MONO_PROCESS
++    if (!thread && (f & LX_CLONE_VM)) lkd_mm_mark_shared_process(c->mm);
++#endif
+     int e = lkd_engine()->spawn_thread(c, &regs);
+     if (e < 0) {
+         lkd_task_unpublish(c);
+@@ -316,8 +319,22 @@ static int64_t do_clone(lkd_task *t, struct kclone *k)
+     int64_t e = validate(k);
+     if (e < 0) return e;
+     if (k->flags & LX_CLONE_THREAD) k->exit_signal = 0;
++#ifdef LKD_MONO_PROCESS
++    /* Keep private clone restricted to plain fork. VM-sharing processes
++     * currently support independent fd/fs/signal tables, as used by vfork. */
++    if (!(k->flags & LX_CLONE_THREAD)) {
++        const uint64_t supported = LX_CLONE_VM | LX_CLONE_VFORK | LX_CLONE_SETTLS |
++            LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID |
++            LX_CLONE_UNTRACED;
++        if (k->flags & LX_CLONE_VM) {
++            if (k->flags & ~supported) return -LX_ENOSYS;
++        } else if (k->flags || k->stack) return -LX_ENOSYS;
++    }
++    return clone_in_process(t, k);
++#else
+     if (k->flags & LX_CLONE_VM) return clone_in_process(t, k);
+     return clone_fork(t, k);
++#endif
+ }
+ 
+ /* ---- Syscalls ----------------------------------------------------------------------------------------- */
+diff --git a/lkd/src/task/exec.c b/lkd/src/task/exec.c
+index 7cd1ad1..61bf634 100644
+--- a/lkd/src/task/exec.c
++++ b/lkd/src/task/exec.c
+@@ -40,6 +40,9 @@ pid_t clone_migrate_fork(lkd_task *t);
+ static _Thread_local struct {
+     const lkd_exec_image *img;
+     int readable;
++#ifdef LKD_MONO_PROCESS
++    lkd_mm *new_mm;
++#endif
+     const char *filename;
+ } g_pending;
+ 
+@@ -346,6 +349,14 @@ void lkd_task_exec_commit(lkd_task *t)
+     atomic_fetch_or(&t->flags, LKD_TF_EXEC);
+     if (p->nthreads > 1) task_de_thread(t, &g_exec_old_tid);
+     task_mm_release(t); /* exec_mm_release(): robust list and clear_child_tid of the old image */
++#ifdef LKD_MONO_PROCESS
++    if (g_pending.new_mm) {
++        lkd_mm *old = t->mm;
++        t->mm = g_pending.new_mm;
++        lkd_mono_activate_task(t);
++        lkd_mm_put(old);
++    }
++#endif
+     t->restart.fn = NULL;
+     t->sud_on = 0; /* syscall user dispatch does not survive exec */
+     t->sud_offset = t->sud_len = t->sud_selector = 0;
+@@ -465,6 +476,7 @@ static int64_t do_execve(lkd_task *t, int dirfd, uint64_t path_gva, uint64_t arg
+     if (e < 0) { lkd_exec_image_free(&img); free(path); return e; }
+     g_exec_old_tid = old_tid;
+ 
++#ifndef LKD_MONO_PROCESS
+     if (t->proc->wait->cohosted) {
+         pid_t hp = clone_migrate_fork(t);
+         if (hp < 0) { lkd_exec_image_free(&img); free(path); return hp; }
+@@ -485,10 +497,34 @@ static int64_t do_execve(lkd_task *t, int dirfd, uint64_t path_gva, uint64_t arg
+         }
+     }
+ 
++#endif
++#ifdef LKD_PROCESS_AUDIT
++    /* Only executable basenames, never command-line parameters or environment. */
++    const char *pe = "-";
++    for (int i = 0; i < img.argc; i++) {
++        const char *a = img.argv[i]; size_t n = strlen(a);
++        if (n >= 4 && !strcasecmp(a + n - 4, ".exe")) {
++            pe = a;
++            for (const char *q = a; *q; q++) if (*q == '/' || *q == '\\') pe = q + 1;
++            break;
++        }
++    }
++    lkd_log("process-audit exec guest=%d host=%d image=%s pe=%s",
++            t->proc->pid, getpid(), img.guest_path, pe);
++#endif
++#ifdef LKD_MONO_PROCESS
++    if (lkd_mm_needs_exec_detach(t->mm)) {
++        g_pending.new_mm = lkd_mm_new_exec();
++        if (!g_pending.new_mm) { lkd_exec_image_free(&img); free(path); return -LX_ENOMEM; }
++    }
++#endif
+     g_pending.img = &img;
+     g_pending.readable = readable;
+     g_pending.filename = img.original_path;
+     lkd_exec_commit(t, &img);
++#ifdef LKD_MONO_PROCESS
++    g_pending.new_mm = NULL;
++#endif
+     g_pending.img = NULL;
+     g_pending.filename = NULL;
+ 
+diff --git a/lkd/src/task/tasks.c b/lkd/src/task/tasks.c
+index 22fe820..0a52517 100644
+--- a/lkd/src/task/tasks.c
++++ b/lkd/src/task/tasks.c
+@@ -29,6 +29,10 @@ struct ltask {
+ static pthread_mutex_t g_tasks = PTHREAD_MUTEX_INITIALIZER;
+ static struct ltask g_ltab[LTAB_MAX];
+ static int g_ln;
++#ifdef LKD_MONO_PROCESS
++static _Atomic int mono_root_pid, mono_exit_code;
++int lkd_mono_exit_code(void) { return atomic_load(&mono_exit_code); }
++#endif
+ 
+ void tasks_lock(void) { pthread_mutex_lock(&g_tasks); }
+ void tasks_unlock(void) { pthread_mutex_unlock(&g_tasks); }
+@@ -211,6 +215,9 @@ static lkd_task *task_alloc_pid(lkd_task *parent, uint64_t clone_flags, int32_t
+         if (pid < 0) goto fail;
+         t->proc = proc_new_from(parent, pid, clone_flags);
+         if (!t->proc) goto fail;
++#ifdef LKD_MONO_PROCESS
++        t->proc->wait->cohosted = 1;
++#endif
+         t->tid = pid;
+         t->exit_signal_to_parent = (int32_t)(clone_flags & 0xff);
+     }
+@@ -638,6 +645,9 @@ lkd_task *lkd_task_create_main(const lkd_main_spec *spec)
+         if (r) p->wait->rec = r;
+         fam_unlock();
+     }
++#ifdef LKD_MONO_PROCESS
++    atomic_store(&mono_root_pid, t->proc->pid);
++#endif
+     lkd_task_publish(t);
+     return t;
+ }
+@@ -771,10 +781,21 @@ int lkd_task_release(lkd_task *t, int *exit_status_out)
+     int host_exit = 0;
+     if (last) lkd_hooks_proc_exit(t);
+     if (last || group) host_exit = proc_die(t, status);
++#ifdef LKD_MONO_PROCESS
++    /* Publish before removing the root from the live-task table: a concurrent
++     * last child must never observe the default status after root death. */
++    if (last && p->pid == atomic_load(&mono_root_pid))
++        atomic_store(&mono_exit_code, LX_WIFEXITED(status) ? LX_WEXITSTATUS(status) : 128 + LX_WTERMSIG(status));
++#endif
+     tasks_forget(t);
+     if (exit_status_out)
+         *exit_status_out = LX_WIFEXITED(status) ? LX_WEXITSTATUS(status) : 128 + LX_WTERMSIG(status);
+     lkd_task_put(t);
++#ifdef LKD_MONO_PROCESS
++    tasks_lock();
++    host_exit = g_ln == 0;
++    tasks_unlock();
++#endif
+     return host_exit;
+ }
+ 
+diff --git a/fexdarwin/include/GuestRead.h b/fexdarwin/include/GuestRead.h
+new file mode 100644
+--- /dev/null
++++ b/fexdarwin/include/GuestRead.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <FEXCore/Utils/GuestBase.h>
++
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++
++inline bool ReadGuest(uint64_t Gva, void* Out, size_t Len) {
++  if (!FEXCore::GuestRangeValid(Gva, Len)) return false;
++  const auto* Host = FEXCore::G2H(Gva);
++  if (!Host) return false;
++
++  mach_vm_size_t Got = 0;
++  return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(Host), Len,
++                                reinterpret_cast<mach_vm_address_t>(Out), &Got) == KERN_SUCCESS &&
++         Got == Len;
++}
+diff --git a/fexdarwin/src/CrashReport.cpp b/fexdarwin/src/CrashReport.cpp
+--- a/fexdarwin/src/CrashReport.cpp
++++ b/fexdarwin/src/CrashReport.cpp
+@@ -5,6 +5,7 @@
+ }
+ #include "DarwinContext.h"
+ #include "Host.h"
++#include "GuestRead.h"
+ #include "LkdGlue.h"
+ 
+ #include <FEXCore/Core/X86Enums.h>
+@@ -362,7 +363,7 @@
+   Put("[fexdarwin]   guest rip %#llx", (ull)St.rip);
+   PutGuestWhere(T->Task, St.rip);
+   uint8_t Code[32];
+-  if (St.rip >= 16 && ReadHost(FEXCore::GuestBase + St.rip - 16, Code, sizeof Code)) {
++  if (St.rip >= 16 && ReadGuest(St.rip - 16, Code, sizeof Code)) {
+     Put("\n[fexdarwin]   guest code [rip-16, rip+16):");
+     for (int I = 0; I < 32; I++) Put(I == 16 ? " >%02x" : " %02x", Code[I]);
+   }
+@@ -373,7 +374,7 @@
+   uint64_t Buf[64];
+   unsigned Hits = 0;
+   for (uint64_t Off = 0; Off < 64 * 1024 && Hits < 32; Off += sizeof Buf) {
+-    if (!ReadHost(FEXCore::GuestBase + Rsp + Off, Buf, sizeof Buf)) break;
++    if (Off > UINT64_MAX - Rsp || !ReadGuest(Rsp + Off, Buf, sizeof Buf)) break;
+     for (size_t I = 0; I < sizeof Buf / 8 && Hits < 32; I++) {
+       const uint64_t V = Buf[I];
+       if (V < 0x10000 || V >= (1ull << 47) || !T->Task || !GuestExecutable(T->Task, V)) continue;

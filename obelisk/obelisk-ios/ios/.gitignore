@@ -1,0 +1,6 @@
+# Projet Xcode généré par xcodegen (on versionne project.yml, pas le .xcodeproj)
+*.xcodeproj/
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/

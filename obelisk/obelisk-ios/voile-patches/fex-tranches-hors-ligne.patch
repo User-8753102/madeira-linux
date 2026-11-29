@@ -1,0 +1,77 @@
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -6,6 +6,7 @@
+ */
+ 
+ #pragma once
++#include <deque>
+ #include <FEXCore/Utils/GuestBase.h>
+ 
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+@@ -161,11 +162,45 @@
+   // Dst = hôte(Guest), accès de Bytes octets contrôlé. Mode linéaire : borne J1.6 puis
+   // GUESTBASE + Guest. Mode tranches : table, BRK 0x6000 sur tranche sans hôte ; le
+   // débordement d'une tranche faute sur la garde qui la suit (invariant de guest_slots).
++  struct SlotFaultStub {
++    ARMEmitter::ForwardLabel Label {};
++    ARMEmitter::BackwardLabel Back {};
++    uint16_t Imm {};
++  };
++  std::deque<SlotFaultStub> SlotFaultStubs;
++  static bool SlotFaultOutOfLine() {
++    static const bool On = [] { const char* E = getenv("OBH_SLOT_OOL"); return !E || *E != '0'; }();
++    return On;
++  }
++  void EmitSlotFaultStubs() {
++    for (auto& Stub : SlotFaultStubs) {
++      BindOrRestart(&Stub.Label);
++      if (adr(GUESTCHECK, &Stub.Back) != ARMEmitter::BranchEncodeSucceeded::Success) {
++        FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::EnableFarARM64Jumps));
++      }
++      brk(Stub.Imm);
++    }
++    SlotFaultStubs.clear();
++  }
+   void ToHost(ARMEmitter::Register Dst, ARMEmitter::Register Guest, uint64_t Bytes, bool Write, bool Stack = false) {
+ #ifdef FEX_GUEST_BASE
+     if (SlotMode()) {
+-      GuestSlots::EmitTranslate(*this, Dst, Guest, GUESTBASE, GUESTCHECK, SlotLayout(),
+-                                0x6000 | (Stack ? 0x100 : 0) | (Write ? 0x20 : 0) | Guest.Idx());
++      const uint16_t BrkImm = 0x6000 | (Stack ? 0x100 : 0) | (Write ? 0x20 : 0) | Guest.Idx();
++      if (SlotFaultOutOfLine()) {
++        // 16 nov. : le cas « sans hôte » part dans un bout de code en fin de bloc ; la ligne n'a plus de saut pris.
++        auto& Stub = SlotFaultStubs.emplace_back();
++        Stub.Imm = BrkImm | 0x400;
++        (void)Bind(&Stub.Back);
++        const auto L = SlotLayout();
++        lsr(ARMEmitter::Size::i64Bit, GUESTCHECK, Guest, GuestSlots::GuestBits);
++        cbnz_OrRestart(ARMEmitter::Size::i64Bit, GUESTCHECK, &Stub.Label);
++        lsr(ARMEmitter::Size::i64Bit, GUESTCHECK, Guest, L.Shift);
++        ldr(GUESTCHECK, ARMEmitter::Register(GUESTBASE), ARMEmitter::Register(GUESTCHECK), ARMEmitter::ExtendedType::LSL_64, 3);
++        cbz_OrRestart(ARMEmitter::Size::i64Bit, GUESTCHECK, &Stub.Label);
++        add(ARMEmitter::Size::i64Bit, Dst, Guest, GUESTCHECK, ARMEmitter::ShiftType::LSL, 0);
++        return;
++      }
++      GuestSlots::EmitTranslate(*this, Dst, Guest, GUESTBASE, GUESTCHECK, SlotLayout(), BrkImm);
+       return;
+     }
+     CheckGuestAddress(Guest, Bytes, Write, false, Stack);
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1040,6 +1040,7 @@
+   uint32_t SSACount = IR->GetSSACount();
+   JumpTargets.clear();
+   CallReturnTargets.clear();
++  SlotFaultStubs.clear();
+   PendingJumpThunks.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+@@ -1174,6 +1175,8 @@
+   }
+   PendingTargetLabel = nullptr;
+ 
++  EmitSlotFaultStubs();
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
