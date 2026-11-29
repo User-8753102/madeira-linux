@@ -564,6 +564,8 @@ extension ObeliskLinuxSession {
         echo "[linux-game] stage=prefix-create" >&2
         /opt/wine/bin/wine wineboot -i || { echo "[linux-game] wineboot failed" >&2; exit 3; }
         /opt/wine/bin/wineserver -w
+        # The registry files can land after wineserver -w returns (seen on iPhone, 29 Nov 2026).
+        n=0; while [ ! -f "$WINEPREFIX/system.reg" ] && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done
         mkdir -p "$WINEPREFIX/drive_c/windows/system32"
         for dll in /home/user/.obelisk-neptune/*.dll; do
             [ -f "$dll" ] && cp -f "$dll" "$WINEPREFIX/drive_c/windows/system32/"
