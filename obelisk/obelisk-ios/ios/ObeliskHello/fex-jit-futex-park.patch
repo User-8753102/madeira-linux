@@ -1,0 +1,71 @@
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -745,9 +745,45 @@
+ }
+
+ void Arm64JITCore::SyscallThenMigrate(FEXCore::HLE::SyscallHandler* Handler, FEXCore::Core::CpuStateFrame* Frame) {
++  auto* Thread = Frame->Thread;
++#ifdef __APPLE__
++  static const bool ParkFutex = [] {
++    const char* Value = getenv("OBH_JIT_PARK_FUTEX");
++    return Value && strcmp(Value, "1") == 0;
++  }();
++  constexpr uint64_t LinuxFutex64 = 202;
++  constexpr uint64_t PrivateAndClockFlags = 128 | 256;
++  constexpr uint64_t FutexWait = 0;
++  constexpr uint64_t FutexWaitBitset = 9;
++  const auto Operation = Frame->State.gregs[X86State::REG_RSI] & ~PrivateAndClockFlags;
++  auto* Backend = static_cast<Arm64JITCore*>(Thread->CPUBackend.get());
++  const bool Park = ParkFutex && Backend->CTX->Config.Is64BitMode() &&
++                    Frame->State.gregs[X86State::REG_RAX] == LinuxFutex64 &&
++                    (Operation == FutexWait || Operation == FutexWaitBitset) &&
++                    Frame->State.gregs[X86State::REG_R10] == 0 && Frame->SignalHandlerRefCounter == 0;
++  if (Park) {
++    // The return PC belongs to the dispatcher, and guest signals stay deferred during the syscall.
++    auto Invalidation = GuardSignalDeferringSection<std::unique_lock>(Backend->CTX->CodeInvalidationMutex, Thread);
++    auto Previous = std::move(Backend->CurrentCodeBuffer);
++    {
++      auto Cache = Previous->LookupCache->AcquireWriteLock();
++      Thread->LookupCache->ClearThreadLocalCaches(Cache);
++      Thread->LookupCache->Shared = nullptr;
++    }
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Backend->SignalHandlerCodeBuffers.clear();
++  }
++#endif
+   Handler->HandleSyscall(Frame);
++#ifdef __APPLE__
++  if (Park) {
++    auto Invalidation = GuardSignalDeferringSection<std::unique_lock>(Backend->CTX->CodeInvalidationMutex, Thread);
++    Backend->CurrentCodeBuffer = Backend->SharedCodeBuffers.GetLatest();
++    Thread->LookupCache->Shared = Backend->CurrentCodeBuffer->LookupCache.get();
++    return;
++  }
++#endif
+   // A syscall ends its JIT block. Only dispatcher code is on the host stack here.
+-  auto* Thread = Frame->Thread;
+   if (Thread->CPUBackend->IsCodeBufferStale()) {
+     auto lk = GuardSignalDeferringSection<std::shared_lock>(
+       static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1284,7 +1284,7 @@
+   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
+   Thread->FrontendDecoder->ResetExecutableRangeCache();
+
+-  if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
++  if (Thread->LookupCache->Shared && Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
+     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+
+     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -343,7 +343,7 @@
+       return Buffer.ContainsCode(Address);
+     };
+
+-    if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
++    if (CurrentCodeBuffer && CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
+       return true;
+     }
+     for (const auto& Buffer : SignalHandlerCodeBuffers) {

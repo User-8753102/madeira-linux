@@ -1,0 +1,717 @@
+diff --git a/fexdarwin/CMakeLists.txt b/fexdarwin/CMakeLists.txt
+index e6be6d2..7e36de1 100644
+--- a/fexdarwin/CMakeLists.txt
++++ b/fexdarwin/CMakeLists.txt
+@@ -42,6 +42,15 @@ get_filename_component(lkd_lib_dir "${LKD_LIB}" DIRECTORY)
+ get_filename_component(lkd_build_dir "${lkd_lib_dir}" DIRECTORY)
+ check_mono_abi("${lkd_build_dir}" "LKD")
+ 
++if(LKD_MONO_PROCESS)
++  set(lkd_header "${LKD_DIR}/include/lkd/lkd.h")
++  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${lkd_header}")
++  file(STRINGS "${lkd_header}" slot_api REGEX "^int lkd_mono_slot_config\\(")
++  if(slot_api)
++    add_compile_definitions(OBELISK_SLOTS=1)
++  endif()
++endif()
++
+ 
+ foreach(L
+     FEXCore/Source/libFEXCore.a FEXCore/Source/libFEXCore_Base.a FEXCore/Source/libJemallocDummy.a
+diff --git a/fexdarwin/include/DarwinSignalDelegator.h b/fexdarwin/include/DarwinSignalDelegator.h
+index 61f268e..044034c 100644
+--- a/fexdarwin/include/DarwinSignalDelegator.h
++++ b/fexdarwin/include/DarwinSignalDelegator.h
+@@ -19,6 +19,8 @@ public:
+   void SpillSRA(FEXCore::Core::InternalThreadState* Thread, ucontext_t* Uc, uint32_t IgnoreMask);
+
+   // Invalidate the translations of [Start, Start + Len) in every thread, then run After while the locks are held.
++  void InvalidateGuestCodeRange(Host& Owner, FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Len,
++                                FEXCore::Context::CodeRangeInvalidationFn After = {});
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Len,
+                                 FEXCore::Context::CodeRangeInvalidationFn After = {});
+
+diff --git a/fexdarwin/include/Host.h b/fexdarwin/include/Host.h
+index 759d55a..01718fc 100644
+--- a/fexdarwin/include/Host.h
++++ b/fexdarwin/include/Host.h
+@@ -123,7 +123,9 @@ struct Host {
+ extern thread_local Host* G;
+ extern Host* MonoRootHost;
+ void BindMonoHost(Host* Owner);
++void InitMonoHostDomain(Host* Owner, lkd_task* Task);
+ void DestroyMonoDomain(Host* Owner);
++void RegisterMonoDomain(Host* Owner);
+ void ActivateGuestDomain(GuestThread* T);
+ #else
+ extern Host* G;
+diff --git a/fexdarwin/include/HostThread.h b/fexdarwin/include/HostThread.h
+new file mode 100644
+index 0000000..0b9c43d
+--- /dev/null
++++ b/fexdarwin/include/HostThread.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <pthread.h>
++
++constexpr size_t GuestWorkerStackBytes = 8UL << 20;
++constexpr size_t HostHelperStackBytes = 512UL << 10;
++
++inline int CreateHostThread(pthread_t* Thread, size_t StackBytes, void* (*Entry)(void*), void* Arg) {
++  pthread_attr_t Attr;
++  int Error = pthread_attr_init(&Attr);
++  if (Error) return Error;
++  Error = pthread_attr_setstacksize(&Attr, StackBytes);
++  if (!Error) Error = pthread_create(Thread, &Attr, Entry, Arg);
++  pthread_attr_destroy(&Attr);
++  return Error;
++}
+diff --git a/fexdarwin/src/DarwinSignalDelegator.cpp b/fexdarwin/src/DarwinSignalDelegator.cpp
+index 1d91dcc..b6c15f4 100644
+--- a/fexdarwin/src/DarwinSignalDelegator.cpp
++++ b/fexdarwin/src/DarwinSignalDelegator.cpp
+@@ -9,6 +9,7 @@
+ #include "HitchLog.h"
+ #include "LkdGlue.h"
+ #include <FEXCore/Utils/GuestBase.h>
++#include <lkd/lkd.h>
+ #include "DarwinContext.h"
+ #include "Host.h"
+ #include "DarwinSyscallHandler.h"
+@@ -197,13 +198,18 @@ void DarwinSignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread,
+
+ void DarwinSignalDelegator::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Len,
+                                                      FEXCore::Context::CodeRangeInvalidationFn After) {
++  InvalidateGuestCodeRange(*G, CallingThread, Start, Len, After);
++}
++
++void DarwinSignalDelegator::InvalidateGuestCodeRange(Host& Owner, FEXCore::Core::InternalThreadState* CallingThread,
++                                                     uint64_t Start, uint64_t Len, FEXCore::Context::CodeRangeInvalidationFn After) {
+   // Before any lock: a compilation that runs now must not record its bytes for ReviveTranslations.
+   FEXCore::Context::CodeInvalidations.Note(Start, Len);
+-  std::lock_guard<std::mutex> ThreadsLk(G->ThreadsLock);
+-  auto Lk = FEXCore::GuardSignalDeferringSectionWithFallback(G->CTX->GetCodeInvalidationMutex(), CallingThread);
+-  G->CTX->InvalidateCodeBuffersCodeRange(Start, Len);
+-  for (GuestThread* T : G->Threads) {
+-    G->CTX->InvalidateThreadCachedCodeRange(T->State, Start, Len);
++  std::lock_guard<std::mutex> ThreadsLk(Owner.ThreadsLock);
++  auto Lk = FEXCore::GuardSignalDeferringSectionWithFallback(Owner.CTX->GetCodeInvalidationMutex(), CallingThread);
++  Owner.CTX->InvalidateCodeBuffersCodeRange(Start, Len);
++  for (GuestThread* T : Owner.Threads) {
++    Owner.CTX->InvalidateThreadCachedCodeRange(T->State, Start, Len);
+   }
+   if (After) {
+     After(Start, Len);
+@@ -258,6 +264,7 @@ void DarwinSignalDelegator::Handler(int Sig, siginfo_t* Info, void* Uctx) {
+ 
+ bool DarwinSignalDelegator::HandleSmcWrite(GuestThread* T, int Sig, siginfo_t* Info, ucontext_t* Uc) {
+   const uint64_t Fault = FEXCore::H2G(Info->si_addr);
++  if (FEXCore::GuestSlotTable && (Fault == ~0ULL || FEXCore::G2H(Fault) != Info->si_addr)) return false;
+   auto* Th = T->State;
+   uint64_t PageBase;
+   if (LkdEnabled()) {
+@@ -351,7 +358,7 @@ struct GuardedLoad {
+   uint64_t WbValue = 0;
+ };
+
+-bool DecodeGuardedLoad(ucontext_t* Uc, uint64_t FaultHost, GuardedLoad& D) {
++bool DecodeGuardedLoad(ucontext_t* Uc, uint64_t FaultHost, GuardedLoad& D, bool SlotCrossing = false) {
+   D.Insn = GuardedLoadPatch::InstructionAt(DarwinCtx::GetPc(Uc)); // the original load of a patched site
+   if (!GuardedLoadStub::DecodeLoad(D.Insn, D.L)) return false;
+   const auto& L = D.L;
+@@ -376,6 +383,7 @@ bool DecodeGuardedLoad(ucontext_t* Uc, uint64_t FaultHost, GuardedLoad& D) {
+     D.Wb = static_cast<int>(L.Rn);
+     D.WbValue = Base + Offset;
+   }
++  if (SlotCrossing) return FaultHost - D.Addr < L.Bytes();
+   // The whole access in the 4 KiB guest page that faulted.
+   return (D.Addr & ~0xfffull) == (FaultHost & ~0xfffull) &&
+          ((D.Addr + L.Bytes() - 1) & ~0xfffull) == (FaultHost & ~0xfffull);
+@@ -432,7 +440,7 @@ struct GuardedStoreOp {
+   uint64_t WbValue = 0;
+ };
+
+-bool DecodeGuardedStore(ucontext_t* Uc, uint64_t FaultHost, GuardedStoreOp& D) {
++bool DecodeGuardedStore(ucontext_t* Uc, uint64_t FaultHost, GuardedStoreOp& D, bool SlotCrossing = false) {
+   const uint32_t Insn = *reinterpret_cast<const uint32_t*>(DarwinCtx::GetPc(Uc));
+   if (!GuardedStore::DecodeStore(Insn, D.S)) return false;
+   const auto& S = D.S;
+@@ -458,16 +466,15 @@ bool DecodeGuardedStore(ucontext_t* Uc, uint64_t FaultHost, GuardedStoreOp& D) {
+     D.Wb = static_cast<int>(S.Rn);
+     D.WbValue = Base + Offset;
+   }
++  if (SlotCrossing) return FaultHost - D.Addr < S.Bytes();
+   return (D.Addr & ~0xfffull) == (FaultHost & ~0xfffull) &&
+          ((D.Addr + S.Bytes() - 1) & ~0xfffull) == (FaultHost & ~0xfffull);
+ }
+
+-// Stores the registers to Dst, the alias of D.Addr, and moves past the store.
+-void ApplyGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D, uint8_t* Dst) {
++void ReadGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D, uint8_t* Data) {
+   const uint64_t* X = DarwinCtx::GPRs(Uc);
+   const auto& S = D.S;
+   const unsigned N = 1u << S.Size;
+-  uint8_t Data[32];
+   auto Get = [&](unsigned Reg, uint8_t* Out) {
+     if (S.Vec) {
+       const __uint128_t V = DarwinCtx::Fprs(Uc)[Reg];
+@@ -479,6 +486,20 @@ void ApplyGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D, uint8_t* Dst) {
+   };
+   Get(S.Rt, Data);
+   if (S.IsPair()) Get(S.Rt2, Data + N);
++}
++
++void FinishGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D) {
++  if (D.Wb == 31) DarwinCtx::SetSp(Uc, D.WbValue);
++  else if (D.Wb >= 0) DarwinCtx::GPRs(Uc)[D.Wb] = D.WbValue;
++  DarwinCtx::SetPc(Uc, DarwinCtx::GetPc(Uc) + 4);
++}
++
++// Stores the registers to Dst, the alias of D.Addr, and moves past the store.
++void ApplyGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D, uint8_t* Dst) {
++  const auto& S = D.S;
++  const unsigned N = 1u << S.Size;
++  alignas(16) uint8_t Data[32];
++  ReadGuardedStore(Uc, D, Data);
+   const unsigned Elements = S.IsPair() ? 2 : 1;
+   if (S.IsRelease()) __atomic_thread_fence(__ATOMIC_RELEASE);
+   for (unsigned E = 0; E < Elements; E++) {
+@@ -492,9 +513,60 @@ void ApplyGuardedStore(ucontext_t* Uc, const GuardedStoreOp& D, uint8_t* Dst) {
+     default: memcpy(To, From, N); break;
+     }
+   }
+-  if (D.Wb == 31) DarwinCtx::SetSp(Uc, D.WbValue);
+-  else if (D.Wb >= 0) DarwinCtx::GPRs(Uc)[D.Wb] = D.WbValue;
+-  DarwinCtx::SetPc(Uc, DarwinCtx::GetPc(Uc) + 4);
++  FinishGuardedStore(Uc, D);
++}
++
++uint64_t SlotGuestAnchor(uint64_t Host) {
++  const auto* Ptr = reinterpret_cast<void*>(Host);
++  const uint64_t Guest = FEXCore::H2G(Ptr);
++  return Guest != ~0ULL && FEXCore::G2H(Guest) == Ptr ? Guest : ~0ULL;
++}
++
++void TraceSlotGuard(const char* Kind, uint64_t HostAnchor, uint64_t GuestAnchor, uint64_t Offset,
++                    uint64_t GuestAddr, const char* Result) {
++  if (!G->Opt.TraceSignals) return;
++  Say("[slots] guard %s active-host=0x%llx active-guest=0x%llx offset=0x%llx guest=0x%llx %s\n",
++      Kind, (unsigned long long)(HostAnchor >> FEXCore::GuestSlotShift),
++      (unsigned long long)(GuestAnchor >> FEXCore::GuestSlotShift),
++      (unsigned long long)Offset, (unsigned long long)GuestAddr, Result);
++}
++
++bool EmulateSlotCrossing(ucontext_t* Uc, uint64_t Host, uint64_t GuardBase, uint64_t Guest, bool Write) {
++  // Only an ordinary memory instruction whose first byte belongs to the preceding active
++  // slot can be retried. LKD validates both guest pages and copies each host chunk separately.
++  const auto GuestStart = [&](uint64_t Start, unsigned Bytes, uint64_t& Addr) {
++    if (Start >= GuardBase || Host - Start >= Bytes) return false;
++    Addr = Guest - (Host - Start);
++    return FEXCore::G2H(Addr) == reinterpret_cast<void*>(Start) &&
++           FEXCore::G2H(Addr + Bytes - 1) &&
++           GuestProtAt(Addr) > 0 && GuestProtAt(Addr + Bytes - 1) > 0;
++  };
++
++  uint8_t Data[32];
++  uint64_t Addr;
++  if (Write) {
++    GuardedStoreOp D {};
++    if (!DecodeGuardedStore(Uc, Host, D, true) || !GuestStart(D.Addr, D.S.Bytes(), Addr)) return false;
++    ReadGuardedStore(Uc, D, Data);
++    if (D.S.IsRelease()) __atomic_thread_fence(__ATOMIC_RELEASE);
++    const int Status = lkd_user_write(Addr, Data, D.S.Bytes());
++    // LKD may temporarily open code-watched pages for the copy.
++    fexdarwin_lkd_guard_close_all();
++    if (Status != 0) return false;
++    FinishGuardedStore(Uc, D);
++  } else {
++    GuardedLoad D {};
++    if (!DecodeGuardedLoad(Uc, Host, D, true) || !GuestStart(D.Addr, D.L.Bytes(), Addr)) return false;
++    const int Status = lkd_user_read(Addr, Data, D.L.Bytes());
++    // LKD may temporarily open code-watched pages for the copy.
++    fexdarwin_lkd_guard_close_all();
++    if (Status != 0) return false;
++    if (D.L.Form == GuardedLoadStub::Load::Acquire || D.L.Form == GuardedLoadStub::Load::AcquireUnscaled) {
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    }
++    ApplyGuardedLoad(Uc, D, Data);
++  }
++  return true;
+ }
+ } // namespace
+
+@@ -644,7 +716,36 @@ bool DarwinSignalDelegator::HandleGuestFault(GuestThread* T, int Sig, siginfo_t*
+   if (Sig == SIGTRAP && G->CTX->IsAddressInCodeBuffer(Th, PC)) {
+     const uint32_t Insn = *reinterpret_cast<const uint32_t*>(PC);
+     const uint32_t Imm = (Insn >> 5) & 0xffff;
+-    if ((Insn & 0xffe0001f) == 0xd4200000 && (Imm & 0xfe00) == 0x6000) {
++    const bool IsBrk = (Insn & 0xffe0001f) == 0xd4200000;
++    if (IsBrk && FEXCore::GuestSlotTable && (Imm & 0xfec0) == 0x6200) {
++      const uint64_t HostAddr = DarwinCtx::GetReg(Uc, Imm & 31);
++      const uint64_t SlotBytes = 1ULL << FEXCore::GuestSlotShift;
++      const uint64_t Offset = (HostAddr - FEXCore::GuestSlotPoolBase) & (SlotBytes - 1);
++      const bool Backward = Imm & 0x100;
++      // Recover the delta from the last active slot in the direction the walk came from.
++      const uint64_t Anchor = Backward ? HostAddr - Offset + SlotBytes : HostAddr - Offset - 1;
++      const uint64_t GuestAnchor = SlotGuestAnchor(Anchor);
++      if (GuestAnchor == ~0ULL) return false;
++      F.Addr = GuestAnchor + (HostAddr - Anchor);
++      const bool Write = Imm & 0x20;
++      const int Prot = GuestProtAt(F.Addr);
++      const uint64_t Translated = reinterpret_cast<uint64_t>(FEXCore::G2H(F.Addr));
++      const bool Rebase = Translated && Translated != HostAddr &&
++                          (Write ? Prot >= 0 && (Prot & Linux::PROT_WRITE_) : Prot > 0);
++      TraceSlotGuard("walk", Anchor, GuestAnchor, Offset, F.Addr, Rebase ? "rebased" : "fatal");
++      if (Rebase) {
++        DarwinCtx::SetReg(Uc, Imm & 31, Translated);
++        DarwinCtx::SetPc(Uc, PC + 4);
++        return true;
++      }
++      F.Signal = Linux::L_SIGSEGV;
++      F.TrapNo = Linux::TRAP_PF;
++      const bool Mapped = Prot >= 0;
++      F.SiCode = Mapped ? Linux::SEGV_ACCERR_ : Linux::SEGV_MAPERR_;
++      F.Err = Linux::PF_USER | (Mapped ? Linux::PF_PROT : 0) | ((Imm & 0x20) ? Linux::PF_WRITE : 0);
++      return DeliverGuestSignal(T, Uc, F, false);
++    }
++    if (IsBrk && (Imm & 0xfe00) == 0x6000) {
+       uint64_t Addr = DarwinCtx::GetReg(Uc, Imm & 31);
+       F.Signal = Linux::L_SIGSEGV;
+       if ((Imm & 0x180) == 0x180) {
+@@ -668,6 +769,10 @@ bool DarwinSignalDelegator::HandleGuestFault(GuestThread* T, int Sig, siginfo_t*
+       if (StackFault) F.Signal = Linux::L_SIGBUS;
+       F.TrapNo = Canonical ? Linux::TRAP_PF : (StackFault ? 12 : 13);
+       F.Err = Canonical ? Linux::PF_USER | ((Imm & 0x20) ? Linux::PF_WRITE : 0) : 0;
++      if (FEXCore::GuestSlotTable && (Addr >> 47) == 0 && GuestProtAt(Addr) >= 0) {
++        F.SiCode = Linux::SEGV_ACCERR_;
++        F.Err |= Linux::PF_PROT;
++      }
+       // Linux sanitizes kernel-half faults with PF_PROT without changing si_code.
+       // Verified by the independent x86-64 oracle archived with J1.6.
+       if ((Addr >> 47) == 0x1ffff) F.Err |= Linux::PF_PROT;
+@@ -708,10 +813,25 @@ bool DarwinSignalDelegator::HandleGuestFault(GuestThread* T, int Sig, siginfo_t*
+ 
+   if ((Sig == SIGSEGV || Sig == SIGBUS) && G->CTX->IsAddressInCodeBuffer(Th, PC)) {
+     const uint64_t Addr = FEXCore::H2G(Info->si_addr);
++    if (FEXCore::GuestSlotTable && Addr == ~0ULL) return false;
+     const int Prot = GuestProtAt(Addr);
+     const uint32_t Esr = DarwinCtx::GetEsr(Uc);
+     const bool Write = (Esr >> 6) & 1; // WnR of a data abort syndrome
+-    if (LkdEnabled() && ResolveGuardedFault(T, Uc, Addr, Write, true)) return true;
++    // A pool guard can translate to a guest page hosted elsewhere. Opening that page cannot repair this access.
++    const bool InGuestMapping = !FEXCore::GuestSlotTable || FEXCore::G2H(Addr) == Info->si_addr;
++    if (LkdEnabled() && !InGuestMapping) {
++      const uint64_t Host = reinterpret_cast<uint64_t>(Info->si_addr);
++      const uint64_t Offset = (Host - FEXCore::GuestSlotPoolBase) & ((1ULL << FEXCore::GuestSlotShift) - 1);
++      const uint64_t GuardBase = Host - Offset;
++      const uint64_t Anchor = GuardBase - 1;
++      const uint64_t GuestAnchor = SlotGuestAnchor(Anchor);
++      if (GuestAnchor != ~0ULL && Addr == GuestAnchor + 1 + Offset) {
++        const bool Emulated = EmulateSlotCrossing(Uc, Host, GuardBase, Addr, Write);
++        TraceSlotGuard("access", Anchor, GuestAnchor, Offset, Addr, Emulated ? "emulated" : "fatal");
++        if (Emulated) return true;
++      }
++    }
++    if (LkdEnabled() && InGuestMapping && ResolveGuardedFault(T, Uc, Addr, Write, true)) return true;
+     F.Signal = Linux::L_SIGSEGV;
+     F.SiCode = Prot < 0 ? Linux::SEGV_MAPERR_ : Linux::SEGV_ACCERR_;
+     F.Addr = Addr;
+@@ -786,6 +906,7 @@ bool DarwinSignalDelegator::HandleFault(GuestThread* T, int Sig, siginfo_t* Info
+   if ((Sig == SIGSEGV || Sig == SIGBUS) && LkdEnabled() && !G->CTX->IsAddressInCodeBuffer(Th, PC)) {
+     const uint32_t Esr = DarwinCtx::GetEsr(Uc);
+     const uint64_t GuestAddr = FEXCore::H2G(Info->si_addr);
++    if (FEXCore::GuestSlotTable && GuestAddr == ~0ULL) return false;
+     const bool Write = (Esr >> 6) & 1;
+     if (ResolveGuardedFault(T, Uc, GuestAddr, Write, false)) return true;
+     // 7. The decoder reading code whose page lost its execute permission after the decoder checked it: LKD changes
+diff --git a/fexdarwin/src/DarwinSyscallHandler.cpp b/fexdarwin/src/DarwinSyscallHandler.cpp
+index ef30706..6fd6bf7 100644
+--- a/fexdarwin/src/DarwinSyscallHandler.cpp
++++ b/fexdarwin/src/DarwinSyscallHandler.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++#include "HostThread.h"
+ #include "DarwinSyscallHandler.h"
+ #include "GuardAlias.h"
+ #include "CodeValidation.h"
+@@ -321,11 +322,7 @@ int64_t CloneThread(GuestThread* T, const uint64_t A[6]) {
+   if ((Flags & CLONE_PARENT_SETTID_) && WritableRange(A[2], 4)) *static_cast<int32_t*>(FEXCore::G2H(A[2])) = C->Tid;
+   if ((Flags & CLONE_CHILD_SETTID_) && WritableRange(A[3], 4)) *static_cast<int32_t*>(FEXCore::G2H(A[3])) = C->Tid;
+   if (Flags & CLONE_CHILD_CLEARTID_) C->ClearTidAddr = A[3];
+-  pthread_attr_t Attr;
+-  pthread_attr_init(&Attr);
+-  pthread_attr_setstacksize(&Attr, 8 << 20);
+-  const int E = pthread_create(&C->PThread, &Attr, GuestThreadEntry, C);
+-  pthread_attr_destroy(&Attr);
++  const int E = CreateHostThread(&C->PThread, GuestWorkerStackBytes, GuestThreadEntry, C);
+   if (E != 0) return NegErr(L_EAGAIN);
+   return C->Tid;
+ }
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index c10ac55..d57466c 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -18,6 +18,13 @@
+ #include "LkdLoader.h"
+ thread_local Host* G = nullptr;
+ Host* MonoRootHost = nullptr;
++#ifdef OBELISK_SLOTS
++static bool SlotHostToGuest(uint64_t HostAddr, uint64_t* GuestAddr) {
++  *GuestAddr = lkd_mono_slot_h2g(HostAddr);
++  return *GuestAddr != ~0ULL;
++}
++#endif
++
+ void BindMonoHost(Host* Owner) {
+   G = Owner;
+   FEXCore::GuestBase = Owner->DomainBase.load();
+@@ -25,15 +32,28 @@ void BindMonoHost(Host* Owner) {
+   FEXCore::InstallGuestSlotConfig(Owner->DomainSlots);
+   lkd_guest_slot_table = reinterpret_cast<const int64_t*>(Owner->DomainSlots.Table);
+   lkd_guest_slot_shift = Owner->DomainSlots.Shift;
++  const uint64_t GuestTop = Owner->DomainSlots.Table ? (1ULL << 47) : FEXCore::GuestSize;
++  LkdStackTop = GuestTop ? GuestTop - (64ULL << 20) : 0;
++}
++
++void InitMonoHostDomain(Host* Owner, lkd_task* Task) {
++  G = Owner;
++  lkd_set_current(Task);
++  lkd_mono_activate_task(Task);
++  Owner->DomainBase.store(lkd_guest_base);
++  Owner->DomainSize.store(lkd_guest_size);
++#ifdef OBELISK_SLOTS
++  auto& Slots = Owner->DomainSlots;
++  if (lkd_mono_slot_config(&Slots.Table, &Slots.PoolBase, &Slots.Shift, &Slots.RevBits) == 0)
++    Slots.HostToGuest = SlotHostToGuest;
++#endif
++  BindMonoHost(Owner);
+ }
++
+ void ActivateGuestDomain(GuestThread* T) {
+-  G = T->Owner;
+   lkd_set_current(T->Task);
+   lkd_mono_activate_task(T->Task);
+-  G->DomainBase.store(lkd_guest_base);
+-  G->DomainSize.store(lkd_guest_size);
+-  BindMonoHost(G);
+-  LkdStackTop = lkd_guest_size - (64ULL << 20);
++  BindMonoHost(T->Owner);
+ }
+ #else
+ Host* G = nullptr;
+diff --git a/fexdarwin/src/HitchLog.cpp b/fexdarwin/src/HitchLog.cpp
+index ac141ea..37d3036 100644
+--- a/fexdarwin/src/HitchLog.cpp
++++ b/fexdarwin/src/HitchLog.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++#include "HostThread.h"
+ #include "HitchLog.h"
+ #include "Host.h"
+ 
+@@ -332,7 +333,7 @@ void StartWatcher() {
+   pid_t Was = WatcherPid.load();
+   if (Was != Me && WatcherPid.compare_exchange_strong(Was, Me)) {
+     pthread_t W;
+-    if (pthread_create(&W, nullptr, Watch, nullptr) == 0) pthread_detach(W);
++    if (CreateHostThread(&W, HostHelperStackBytes, Watch, nullptr) == 0) pthread_detach(W);
+   }
+ }
+ } // namespace
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index 791ba68..c4fb17c 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -2,6 +2,7 @@
+ // Engine side of the LKD contract (src/lkd/include/lkd/lkd.h): FEXCore provides the CPU, LKD the Linux kernel.
+ // Enabled with FEXDARWIN_LKD=1; the older built-in syscall table of DarwinSyscallHandler stays the default until LKD
+ // can run the same witnesses.
++#include "HostThread.h"
+ #include "CodeValidation.h"
+ #include "GuardedLoadPatch.h"
+ #include "CrashReport.h"
+@@ -163,6 +164,15 @@ std::vector<std::pair<GuestThread*, pthread_t>> DeadThreads;
+ #ifdef LKD_MONO_PROCESS
+ std::condition_variable DeadChanged;
+ std::atomic<bool> MonoExitRequested {false};
++// Keep registered contexts alive through foreign invalidations. Remove them before their table/base can be reused.
++std::mutex MonoDomainsLock;
++std::vector<Host*> MonoDomains;
++
++bool MatchesMonoDomain(const Host* Owner, uint64_t Table, uint64_t Base) {
++  if (Table || Owner->DomainSlots.Table) return Owner->DomainSlots.Table == Table;
++  return Owner->DomainBase.load() == Base;
++}
++
+ void DestroyMonoDomainImpl(Host* Owner) {
+   Host* Saved = G;
+   BindMonoHost(Owner);
+@@ -171,9 +181,18 @@ void DestroyMonoDomainImpl(Host* Owner) {
+   os_sync_wake_by_address_all(&KickEpoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+   if (Owner->KickHelper) pthread_join(Owner->KickHelper, nullptr);
+   if (Owner->WatchHelper) pthread_join(Owner->WatchHelper, nullptr);
+-  // mm invalidations still need the context; release mm before destroying CTX.
++  {
++    std::lock_guard Lock(MonoDomainsLock);
++    std::erase(MonoDomains, Owner);
++  }
++  // Local mm invalidations still need the context; release mm before destroying CTX.
+   if (Owner->HeldMm) lkd_mono_drop_mm(Owner->HeldMm);
+-  fprintf(stderr, "[mono] released domain base=%#llx\n", (unsigned long long)Owner->DomainBase.load());
++  if (Owner->DomainSlots.Table) {
++    fprintf(stderr, "[mono] released domain base=0x0 slots=0x%llx\n",
++            (unsigned long long)Owner->DomainSlots.Table);
++  } else {
++    fprintf(stderr, "[mono] released domain base=%#llx\n", (unsigned long long)Owner->DomainBase.load());
++  }
+   Owner->CTX.reset();
+   delete Owner;
+   G = Saved == Owner ? nullptr : Saved;
+@@ -496,7 +515,7 @@ void* SupervisorWatchThread(void* Owner) {
+ }
+ void StartSupervisorWatch() {
+   pthread_t W;
+-  if (pthread_create(&W, nullptr, SupervisorWatchThread, G) == 0) {
++  if (CreateHostThread(&W, HostHelperStackBytes, SupervisorWatchThread, G) == 0) {
+ #ifdef LKD_MONO_PROCESS
+     G->WatchHelper = W;
+ #else
+@@ -508,7 +527,7 @@ void StartSupervisorWatch() {
+ void* KickRetryThread(void*);
+ void StartKickRetryThread() {
+   pthread_t Retry;
+-  if (pthread_create(&Retry, nullptr, KickRetryThread, G) == 0) {
++  if (CreateHostThread(&Retry, HostHelperStackBytes, KickRetryThread, G) == 0) {
+ #ifdef LKD_MONO_PROCESS
+     G->KickHelper = Retry;
+ #else
+@@ -578,13 +597,7 @@ GuestThread* CreateMonoChild(lkd_task* Child, GuestThread* Parent, bool Exec = f
+   ChildHost->Features = ParentHost->Features;
+   ChildHost->HeldMm = lkd_mono_hold_mm(Child);
+   ChildHost->Pid = getpid(); // host identity is never replaced by a guest pid
+-  G = ChildHost;
+-  lkd_set_current(Child);
+-  lkd_mono_activate_task(Child);
+-  ChildHost->DomainBase.store(lkd_guest_base);
+-  ChildHost->DomainSize.store(lkd_guest_size);
+-  BindMonoHost(ChildHost);
+-  LkdStackTop = lkd_guest_size - (64ULL << 20);
++  InitMonoHostDomain(ChildHost, Child);
+   ChildHost->CTX = FEXCore::Context::Context::CreateNewContext(ChildHost->Features);
+   ChildHost->Syscalls = std::make_unique<DarwinSyscallHandler>();
+   ChildHost->Signals = std::make_unique<DarwinSignalDelegator>();
+@@ -592,13 +605,19 @@ GuestThread* CreateMonoChild(lkd_task* Child, GuestThread* Parent, bool Exec = f
+   ChildHost->CTX->SetSyscallHandler(ChildHost->Syscalls.get());
+   if (!ChildHost->CTX->InitCore()) { DestroyMonoDomain(ChildHost); return nullptr; }
+   ChildHost->Signals->Install();
++  RegisterMonoDomain(ChildHost);
+   auto* C = CreateGuestThread(Exec ? nullptr : Parent);
+   if (!C) { DestroyMonoDomain(ChildHost); return nullptr; }
+   // One helper per mm/context, joined before its domain is reclaimed.
+   StartKickRetryThread();
+-  fprintf(stderr, "[mono] guest pid=%d host pid=%d base=%#llx size=%#llx\n",
+-          lkd_task_tid(Child), getpid(), (unsigned long long)lkd_guest_base,
+-          (unsigned long long)lkd_guest_size);
++  if (ChildHost->DomainSlots.Table) {
++    fprintf(stderr, "[mono] guest pid=%d host pid=%d base=0x0 slots=0x%llx\n",
++            lkd_task_tid(Child), getpid(), (unsigned long long)ChildHost->DomainSlots.Table);
++  } else {
++    fprintf(stderr, "[mono] guest pid=%d host pid=%d base=%#llx size=%#llx\n",
++            lkd_task_tid(Child), getpid(), (unsigned long long)lkd_guest_base,
++            (unsigned long long)lkd_guest_size);
++  }
+   return C;
+ }
+ #endif
+@@ -636,15 +655,11 @@ int SpawnThread(lkd_task* Child, const lkd_regs* Start) {
+     return -LX_EAGAIN;
+   }
+ #endif
+-  pthread_attr_t Attr;
+-  pthread_attr_init(&Attr);
+-  pthread_attr_setstacksize(&Attr, 8 << 20);
+   pthread_t Worker;
+-  const int E = pthread_create(&Worker, &Attr, SpawnedThreadMain, C);
++  const int E = CreateHostThread(&Worker, GuestWorkerStackBytes, SpawnedThreadMain, C);
+ #ifndef LKD_MONO_PROCESS
+   C->PThread = Worker;
+ #endif
+-  pthread_attr_destroy(&Attr);
+   if (E != 0) {
+     // LKD drops the task on this error: forget it and free what was made for it.
+     { MONO_TASK_GUARD; lkd_task_set_engine_data(Child, nullptr); }
+@@ -659,8 +674,25 @@ void InvalidateCode(uint64_t Gva, uint64_t Len) {
+   // POKE). Without a guest thread, FEX's deferred-signal guard falls back to masking host signals.
+   GuestThread* T = CurrentGuestThread;
+ #ifdef LKD_MONO_PROCESS
+-  // During exec commit the new empty mm has no context yet.
+-  if (G->DomainBase.load() != lkd_guest_base) return;
++  const auto Table = reinterpret_cast<uint64_t>(lkd_guest_slot_table);
++  const auto Base = lkd_guest_base;
++  if (!G || !MatchesMonoDomain(G, Table, Base)) {
++    // LKD selects the target mm for a remote write, while the caller remains bound to its own FEX context.
++    // An empty mm during exec commit has no registered context.
++    std::lock_guard Lock(MonoDomainsLock);
++    for (auto* Target : MonoDomains) {
++      if (MatchesMonoDomain(Target, Table, Base)) {
++        HitchLog::Scope Timed(HitchLog::Kind::Invalidate, Len);
++        Target->Signals->InvalidateGuestCodeRange(*Target, nullptr, Gva, Len);
++        if (Target->Opt.Trace) {
++          fprintf(stderr, "[mono] remote code invalidation domain=0x%llx\n",
++                  (unsigned long long)(Table ? Table : Base));
++        }
++        break;
++      }
++    }
++    return;
++  }
+   if (T && T->Owner != G) T = nullptr;
+ #endif
+   HitchLog::Scope Timed(HitchLog::Kind::Invalidate, Len);
+@@ -815,11 +847,7 @@ int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
+     pthread_t Worker;
+     int Error = Loaded;
+     if (Loaded == 0) {
+-      pthread_attr_t Attr;
+-      pthread_attr_init(&Attr);
+-      pthread_attr_setstacksize(&Attr, 8 << 20);
+-      Error = pthread_create(&Worker, &Attr, SpawnedThreadMain, Next) == 0 ? 0 : -LX_EAGAIN;
+-      pthread_attr_destroy(&Attr);
++      Error = CreateHostThread(&Worker, GuestWorkerStackBytes, SpawnedThreadMain, Next) == 0 ? 0 : -LX_EAGAIN;
+     }
+     if (Error < 0) {
+       DestroyGuestThread(Next);
+@@ -947,6 +975,11 @@ const lkd_engine_ops Ops = {
+ } // namespace
+ #ifdef LKD_MONO_PROCESS
+ void DestroyMonoDomain(Host* Owner) { DestroyMonoDomainImpl(Owner); }
++
++void RegisterMonoDomain(Host* Owner) {
++  std::lock_guard Lock(MonoDomainsLock);
++  MonoDomains.push_back(Owner);
++}
+ #endif
+ #ifdef LKD_MONO_PROCESS
+ void ResumeExecGuest(GuestThread* T) {
+@@ -991,7 +1024,7 @@ int LkdSetup() {
+   }
+ #ifdef LKD_MONO_PROCESS
+   pthread_t Reaper;
+-  if (pthread_create(&Reaper, nullptr, MonoReaper, nullptr) != 0) return -LX_EAGAIN;
++  if (CreateHostThread(&Reaper, HostHelperStackBytes, MonoReaper, nullptr) != 0) return -LX_EAGAIN;
+   pthread_detach(Reaper);
+ #endif
+   StartSupervisorWatch(); // the first process watches itself only through the region guard (kill(self) succeeds)
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+index ab53112..074087d 100644
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // fexdarwin-run [--env K=V ...] [options] ELF [args...]
+ // Runs a freestanding static x86-64 Linux ELF on macOS arm64 through FEXCore (JIT).
++#include "HostThread.h"
+ #include "DarwinHostFeatures.h"
+ #include <FEXCore/Utils/GuestBase.h>
+ #include "DarwinSignalDelegator.h"
+@@ -67,22 +68,20 @@ public:
+ };
+ fextl::unique_ptr<FEXCore::Threads::Thread> CreateFexThread(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char* Name) {
+   auto W = fextl::make_unique<PThreadWrapper>();
+-  pthread_attr_t Attr;
+-  pthread_attr_init(&Attr);
+-  pthread_attr_setstacksize(&Attr, 8 << 20);
+ #ifdef LKD_MONO_PROCESS
+   struct Start { FEXCore::Threads::ThreadFunc Func; void* Arg; Host* Owner; };
+   auto* S = new Start {Func, Arg, G};
+-  pthread_create(&W->T, &Attr, +[](void* P) -> void* {
++  const int Error = CreateHostThread(&W->T, GuestWorkerStackBytes, +[](void* P) -> void* {
+     auto S = *static_cast<Start*>(P);
+     delete static_cast<Start*>(P);
+     BindMonoHost(S.Owner);
+     return S.Func(S.Arg);
+   }, S);
++  if (Error) delete S;
+ #else
+-  pthread_create(&W->T, &Attr, Func, Arg);
++  const int Error = CreateHostThread(&W->T, GuestWorkerStackBytes, Func, Arg);
+ #endif
+-  pthread_attr_destroy(&Attr);
++  if (Error) return {};
+   return W;
+ }
+ void CleanupAfterFork() {}
+@@ -313,10 +312,14 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   Spec.cwd = A.Cwd.c_str();
+   lkd_task* Task = lkd_task_create_main(&Spec);
+   if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
++#ifdef LKD_MONO_PROCESS
++  G->HeldMm = lkd_mono_hold_mm(Task);
++  InitMonoHostDomain(G, Task);
++#endif
+   // FEXDARWIN_WINDOW_CANARY=1 (diagnostics, with FEXDARWIN_GUEST_SIZE): host pages right after
+   // the window, checked when the process exits (exit code 99 if they changed).
+   if (const char* WC = getenv("FEXDARWIN_WINDOW_CANARY"); WC && *WC == '1') {
+-    if (lkd_guest_base + Cfg.guest_window_bytes >= 0x7fff'fe00'0000ULL ||
++    if (FEXCore::GuestSlotTable || lkd_guest_base + Cfg.guest_window_bytes >= 0x7fff'fe00'0000ULL ||
+         !ArmWindowCanary(lkd_guest_base + ((Cfg.guest_window_bytes + 0x3fff) & ~0x3fffULL), 64 << 10)) {
+       fprintf(stderr, "[fexdarwin] cannot place the window canary after the guest window\n");
+       return 70;
+@@ -324,16 +327,11 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   }
+   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
+   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
+-#ifdef LKD_MONO_PROCESS
+-  G->HeldMm = lkd_mono_hold_mm(Task);
+-  G->DomainBase.store(lkd_guest_base);
+-  G->DomainSize.store(lkd_guest_size);
+-  BindMonoHost(G);
+-#else
++#ifndef LKD_MONO_PROCESS
+   FEXCore::GuestBase = lkd_guest_base;
+   FEXCore::GuestSize = lkd_guest_size;
+-#endif
+   LkdStackTop = Cfg.guest_window_bytes - (64ULL << 20);
++#endif
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] LKD mode, guest root %s, guest base %#llx\n", Cfg.guest_root, (unsigned long long)lkd_guest_base);
+ 
+   G->CTX = FEXCore::Context::Context::CreateNewContext(G->Features);
+@@ -343,6 +341,9 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   G->CTX->SetSyscallHandler(G->Syscalls.get());
+   if (!G->CTX->InitCore()) { fprintf(stderr, "[fexdarwin] FEXCore InitCore failed\n"); return 70; }
+   G->Signals->Install();
++#ifdef LKD_MONO_PROCESS
++  RegisterMonoDomain(G);
++#endif
+   fexdarwin_lkd_register_cpuid();
+
+   GuestThread* Main = CreateGuestThread(nullptr);
+@@ -364,11 +365,8 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   if (!LkdLoadProgram(Main, Req, &Err)) { fprintf(stderr, "[fexdarwin] %s\n", Err.c_str()); return 126; }
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] entry=%#llx rsp=%#llx\n", (unsigned long long)Main->StartRip, (unsigned long long)Main->StartRsp);
+ 
+-  pthread_attr_t Attr;
+-  pthread_attr_init(&Attr);
+-  pthread_attr_setstacksize(&Attr, 256ULL << 20);
+   pthread_t Th;
+-  if (pthread_create(&Th, &Attr, GuestThreadEntry, Main) != 0) { fprintf(stderr, "[fexdarwin] pthread_create failed\n"); return 70; }
++  if (CreateHostThread(&Th, GuestWorkerStackBytes, GuestThreadEntry, Main) != 0) { fprintf(stderr, "[fexdarwin] pthread_create failed\n"); return 70; }
+ #ifndef LKD_MONO_PROCESS
+   Main->PThread = Th;
+   pthread_join(Th, nullptr);
+@@ -530,12 +528,9 @@ int main(int argc, char** argv) {
+             G->Mem.Dump().c_str());
+   }
+ 
+-  // Run the guest on a thread with a large stack: the JIT compiler recurses deeply.
+-  pthread_attr_t Attr;
+-  pthread_attr_init(&Attr);
+-  pthread_attr_setstacksize(&Attr, 256ULL << 20);
++  // Run the guest on a worker with the same stack budget as cloned guest threads.
+   pthread_t Th;
+-  if (pthread_create(&Th, &Attr, GuestThreadEntry, Main) != 0) {
++  if (CreateHostThread(&Th, GuestWorkerStackBytes, GuestThreadEntry, Main) != 0) {
+     fprintf(stderr, "[fexdarwin] pthread_create failed\n");
+     return 70;
+   }

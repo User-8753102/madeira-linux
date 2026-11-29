@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Requis pour le JIT via débogueur sur iOS (StikDebug) : le processus doit être
+	     "debuggable". Un profil de développement/sideload fournit get-task-allow ;
+	     une build App Store ne l'a pas, donc elle ne peut pas faire de JIT. -->
+	<key>get-task-allow</key>
+	<true/>
+</dict>
+</plist>

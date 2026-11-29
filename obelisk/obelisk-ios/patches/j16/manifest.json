@@ -1,0 +1,22 @@
+{
+  "date": "2026-11-05",
+  "voile_lkd_commit": "9a210e623bc38a67904b36a040304d0ae9ff72f2",
+  "fex_commit": "fa0eef3cb385763d253d92281f3bb0c2056d96eb",
+  "platform": "macOS-27.2-arm64-arm-64bit",
+  "cpu": "Apple M5 Pro",
+  "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "build": "Release; assertions OFF; LTO OFF; FEX allocator OFF; deployment target macOS 15.0; jobs=8",
+  "sha256": {
+    "before_engine": "5954c38b6db17b17d9ab954744b55578eb96c4efa80832325b782cf5fba92b4a",
+    "after_engine": "72fc878bd0067b4812ef55b8a84bfbcecccb12e99129d742db0911dbe2dcf71d",
+    "probe_elf": "f671ece359219ceb672b05882dd08ee156e31d8fbe35b3a6a90c7faf4c8869d6",
+    "benchmark_elf": "e9fc8780658f54a32062a02130eaf793146742621c22ca567b273f3bcf700442",
+    "fex.patch": "3b4caae20a5d45f837da1484e43f44f349f12b5be888024e0b26beed0d1c3459",
+    "voile-lkd.patch": "a7c486a16cd40e9c59a64a318d42a838f6cdb7e54af0dfa64618572d15c5c9a9",
+    "voile-lkd-diag.patch": "65e574ba8dbc4dcd88f73bdda55dd28da4ac375f3bdf37da8e13e286ad3dd7be"
+  },
+  "patch_application": "Patches generated against the pinned commits; git apply --check passes on clean trees (fex.patch; voile-lkd.patch then voile-lkd-diag.patch; voile-lkd-diag.patch alone). Both engines compiled from them on 2026-11-05.",
+  "revision": "2026-11-05 : borne du sélecteur en opération IR à effet de bord (CheckDescriptorOffset) et #GP(sélecteur) pour MOV Sreg (RaiseGPSelector)",
+  "engine_hashes_note": "before_engine = voile-lkd-diag.patch seul ; after_engine = apply.sh. Mesurés le 2026-11-05 sur ce Mac.",
+  "benchmark_note": "bench.json mesuré le 2026-11-05 avec before_engine et after_engine ci-dessus et benchmark_elf, 9 paires AB/BA + 1 d'échauffement, sans autre processus fexdarwin-run."
+}

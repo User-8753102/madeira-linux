@@ -1,0 +1,2115 @@
+diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
+index 11e741e..d58c2a4 100644
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -80,7 +80,40 @@ static inline void *lkd_g2h(uint64_t gva)
+ #endif
+     return (void *)(uintptr_t)(lkd_guest_size && gva >= lkd_guest_size ? 0 : lkd_guest_base + gva);
+ }
+-static inline uint64_t lkd_h2g(const void *hva) { return (uint64_t)(uintptr_t)hva - lkd_guest_base; }
++#ifdef LKD_MONO_PROCESS
++/* Slot mode: guest address of a host address of the current address space (also one page past the end
++ * of a slot run, see gs_h2g), or ~0 when it belongs to none. */
++uint64_t lkd_mono_slot_h2g(uint64_t hva);
++/* Slot configuration of the current address space, for the engine's JIT (FEXCore::GuestSlotConfig).
++ * Returns 0 when it uses slots, -1 for a linear window. */
++int lkd_mono_slot_config(uint64_t *table, uint64_t *pool_base, unsigned *shift, unsigned *rev_bits);
++#endif
++static inline uint64_t lkd_h2g(const void *hva)
++{
++#ifdef LKD_MONO_PROCESS
++    if (lkd_guest_slot_table) return lkd_mono_slot_h2g((uint64_t)(uintptr_t)hva);
++#endif
++    return (uint64_t)(uintptr_t)hva - lkd_guest_base;
++}
++/* Bytes from gva (at most n) that one host access covers, for code that hands lkd_g2h(gva) to a host
++ * call after lkd_mm_check_range: n in a linear window; in slot mode (ADR-0009) up to
++ * the first slot whose host is not contiguous with gva's, 0 when gva has no host. */
++static inline size_t lkd_host_chunk(uint64_t gva, size_t n)
++{
++#ifdef LKD_MONO_PROCESS
++    if (lkd_guest_slot_table) {
++        int64_t delta = lkd_guest_slot_delta(gva);
++        if (!delta) return 0;
++        unsigned shift = lkd_guest_slot_shift;
++        uint64_t end = ((gva >> shift) + 1) << shift;
++        while (end - gva < n && lkd_guest_slot_delta(end) == delta) end += 1ull << shift;
++        return end - gva < n ? (size_t)(end - gva) : n;
++    }
++#endif
++    (void)gva;
++    return n;
++}
++
+ 
+ /* Fault-safe copies between guest and kernel memory. ANY thread, takes only a leaf lock briefly
+  * (lkd_mm_check_range), safe under any other lock, never blocks. Return 0 or -LX_EFAULT.
+@@ -228,6 +261,13 @@ typedef struct lkd_config {
+                                    * whose guest addresses are host addresses. The engine passes a base
+                                    * (0x80000000000 recommended); lkd_init reserves the window there or at
+                                    * the next free candidate and sets lkd_guest_base (request mm-2). */
++    /* ADR-0009 (obelisk-ios, private): sparse guest space translated by a slot table, LKD_MONO_PROCESS
++     * only, production windows only (guest_window_base != 0). Nonzero = size of the host reserve shared by
++     * every address space of the process; each address space then sees 2^47 guest bytes, of which only
++     * the slots holding accessible pages have host addresses. guest_slot_shift: slot size 2^shift
++     * (0 = 26, 64 MiB). Environment: LKD_SLOT_POOL_MB and LKD_SLOT_SHIFT override them (tests). */
++    uint64_t guest_slot_pool_bytes;
++    unsigned guest_slot_shift;
+ } lkd_config;
+ 
+ /* Optional, before lkd_init(): override defaults. The struct is copied. Environment (read in
+diff --git a/lkd/src/core/api.c b/lkd/src/core/api.c
+index 81a15d8..ef7c06d 100644
+--- a/lkd/src/core/api.c
++++ b/lkd/src/core/api.c
+@@ -1,5 +1,6 @@
+ /* api.c: lkd_init, configuration, per-thread binding and accessors. Owner: core. */
+ #include <stddef.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ 
+@@ -20,6 +21,10 @@ const lkd_config *lkd_config_get(void)
+     if (!g_cfg.gid) g_cfg.gid = 1000;
+     if (!g_cfg.first_pid) g_cfg.first_pid = 2;
+     if (!g_cfg.guest_window_bytes) g_cfg.guest_window_bytes = 1ull << 46;
++    if (!g_cfg.guest_slot_pool_bytes && getenv("LKD_SLOT_POOL_MB"))
++        g_cfg.guest_slot_pool_bytes = strtoull(getenv("LKD_SLOT_POOL_MB"), NULL, 10) << 20;
++    if (!g_cfg.guest_slot_shift && getenv("LKD_SLOT_SHIFT"))
++        g_cfg.guest_slot_shift = (unsigned)strtoul(getenv("LKD_SLOT_SHIFT"), NULL, 10);
+     return &g_cfg;
+ }
+ 
+diff --git a/lkd/src/core/usermem.c b/lkd/src/core/usermem.c
+index d188a3c..6602b9c 100644
+--- a/lkd/src/core/usermem.c
++++ b/lkd/src/core/usermem.c
+@@ -179,24 +179,38 @@ static inline int range_ok(uint64_t gva, size_t n)
+     return gva < limit && n <= limit - gva;
+ }
+ 
+-int lkd_user_read(uint64_t gva, void *dst, size_t n)
++/* Bounds of a user range in slot mode: inside user space, the first byte has a host. The other slots are
++ * checked chunk by chunk (a guest range may span non-contiguous host slots). */
++static inline int range_bounds_ok(uint64_t gva, size_t n)
+ {
+-    if (n == 0) return 0;
+-    if (!range_ok(gva, n)) return -LX_EFAULT;
+-    int r = check_range(gva, n, 0);
+-    if (r) return r;
+-    return lkd_uc_copy(dst, lkd_g2h(gva), n) ? -LX_EFAULT : 0;
++#ifdef LKD_MONO_PROCESS
++    if (lkd_guest_slot_table)
++        return lkd_domain_active() && n && gva < LKD_USER_TOP && n <= LKD_USER_TOP - gva && lkd_guest_slot_delta(gva);
++#endif
++    return range_ok(gva, n);
+ }
+ 
+-int lkd_user_write(uint64_t gva, const void *src, size_t n)
++static int user_copy(uint64_t gva, char *k, size_t n, int write)
+ {
+     if (n == 0) return 0;
+-    if (!range_ok(gva, n)) return -LX_EFAULT;
+-    int r = check_range(gva, n, 1);
++    if (!range_bounds_ok(gva, n)) return -LX_EFAULT;
++    int r = check_range(gva, n, write);
+     if (r) return r;
+-    return lkd_uc_copy(lkd_g2h(gva), src, n) ? -LX_EFAULT : 0;
++    while (n) {
++        size_t c = lkd_host_chunk(gva, n);
++        if (!c) return -LX_EFAULT;
++        if (write ? lkd_uc_copy(lkd_g2h(gva), k, c) : lkd_uc_copy(k, lkd_g2h(gva), c)) return -LX_EFAULT;
++        gva += c;
++        k += c;
++        n -= c;
++    }
++    return 0;
+ }
+ 
++int lkd_user_read(uint64_t gva, void *dst, size_t n) { return user_copy(gva, dst, n, 0); }
++
++int lkd_user_write(uint64_t gva, const void *src, size_t n) { return user_copy(gva, (char *)(uintptr_t)src, n, 1); }
++
+ int lkd_user_zero(uint64_t gva, size_t n)
+ {
+     static const char zeros[256];
+diff --git a/lkd/src/fs/file.c b/lkd/src/fs/file.c
+index 28f7730..afdcfef 100644
+--- a/lkd/src/fs/file.c
++++ b/lkd/src/fs/file.c
+@@ -120,6 +120,8 @@ int64_t fs_host_io(int host_fd, uint64_t gva, uint64_t count, const int64_t *off
+         size_t chunk = (size_t)(count - (uint64_t)done);
+         if (chunk > (1u << 20)) chunk = 1u << 20;
+         if (lkd_mm_check_range(gva + (uint64_t)done, chunk, !is_write) < 0) return done ? done : -LX_EFAULT;
++        chunk = lkd_host_chunk(gva + (uint64_t)done, chunk); /* ADR-0009: one host-contiguous piece */
++        if (!chunk) return done ? done : -LX_EFAULT;
+         void *p = lkd_g2h(gva + (uint64_t)done);
+         ssize_t r;
+         if (off) r = is_write ? pwrite(host_fd, p, chunk, *off + done) : pread(host_fd, p, chunk, *off + done);
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+index 07c93fb..695de01 100644
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -414,17 +414,25 @@ static int page_prot_w(lkd_mm *mm, uint64_t p)
+     return mm_watched(p) ? h & ~PROT_WRITE : h; /* translated code: writes must fault (watch.c) */
+ }
+
+-struct prun { uint64_t s, e; int prot, err; };
++struct prun { uint64_t s, e; int prot, err; enum mm_swap_mode swap; };
+
+-static void prun_emit(struct prun *r, uint64_t a, uint64_t b, int prot)
++static enum mm_swap_mode swap_mode_for(const mm_vma *v)
++{
++    if (!mm_swap_enabled()) return MM_SWAP_KEEP;
++    if (v->prot & LX_PROT_EXEC || v->vflags & VF_STACK_HINT || v->lkind == LBL_STACK)
++        return MM_SWAP_ANON;
++    return mm_swap_candidate(v) ? MM_SWAP_ALLOW : MM_SWAP_KEEP;
++}
++
++static void prun_emit(struct prun *r, uint64_t a, uint64_t b, int prot, enum mm_swap_mode swap)
+ {
+     if (a >= b) return;
+-    if (r->e == a && r->prot == prot) { r->e = b; return; }
++    if (r->e == a && r->prot == prot && r->swap == swap) { r->e = b; return; }
+     if (r->e > r->s) {
+-        int x = mm_host_protect(r->s, r->e - r->s, r->prot);
++        int x = mm_host_protect_mode(r->s, r->e - r->s, r->prot, r->swap);
+         if (x && !r->err) r->err = x;
+     }
+-    r->s = a; r->e = b; r->prot = prot;
++    r->s = a; r->e = b; r->prot = prot; r->swap = swap;
+ }
+
+ /* I2 for every host page of [start, end); pages without VMA go back to PROT_NONE. The walk is by VMA
+@@ -433,7 +441,7 @@ static void prun_emit(struct prun *r, uint64_t a, uint64_t b, int prot)
+ int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end)
+ {
+     uint64_t p = HP_DOWN(start), e = HP_UP(end);
+-    struct prun r = { 0, 0, -1, 0 };
++    struct prun r = { .prot = -1 };
+     mm_watch_lock();
+     while (p < e) {
+         mm_vma *v = vt_first_end_after(&mm->vt, p);
+@@ -442,30 +450,35 @@ int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end)
+             q = v ? HP_DOWN(v->start) : e;
+             if (q > e) q = e;
+             if (q <= p) q = p + mm_hps;
+-            prun_emit(&r, p, q, PROT_NONE);
++            prun_emit(&r, p, q, PROT_NONE, MM_SWAP_KEEP);
+         } else if (v->start <= p && v->end >= p + mm_hps) {
+             q = HP_DOWN(v->end);
+             if (q > e) q = e;
+             int pr = mm_host_prot_of(v->prot);
++            enum mm_swap_mode swap = swap_mode_for(v);
+             if (!(pr & PROT_WRITE)) {
+-                prun_emit(&r, p, q, pr);
++                prun_emit(&r, p, q, pr, swap);
+             } else {
+                 for (uint64_t x = p; x < q;) {
+                     uint64_t w = mm_next_watched(x, q);
+-                    prun_emit(&r, x, w, pr);
++                    prun_emit(&r, x, w, pr, swap);
+                     if (w >= q) break;
+-                    prun_emit(&r, w, w + mm_hps, pr & ~PROT_WRITE);
++                    prun_emit(&r, w, w + mm_hps, pr & ~PROT_WRITE, swap);
+                     x = w + mm_hps;
+                 }
+             }
+         } else {
+             q = p + mm_hps;
+-            prun_emit(&r, p, q, page_prot_w(mm, p));
++            enum mm_swap_mode swap = MM_SWAP_KEEP;
++            for (mm_vma *x = v; x && x->start < q; x = vt_next(&mm->vt, x)) {
++                if (swap_mode_for(x) == MM_SWAP_ANON) { swap = MM_SWAP_ANON; break; }
++            }
++            prun_emit(&r, p, q, page_prot_w(mm, p), swap);
+         }
+         p = q;
+     }
+     if (r.e > r.s && r.prot >= 0) {
+-        int x = mm_host_protect(r.s, r.e - r.s, r.prot);
++        int x = mm_host_protect_mode(r.s, r.e - r.s, r.prot, r.swap);
+         if (x && !r.err) r.err = x;
+     }
+     /* mprotect changes v->prot without the VMA write lock: this is where the change becomes visible */
+@@ -481,10 +494,22 @@ int mm_temp_access(lkd_mm *mm, uint64_t s, uint64_t e, int write)
+ }
+ 
+ /* Zero or file content into [s, e) of v (private VMA). Host pages must be writable. */
++static int fill_run(const mm_vma *v, uint64_t s, uint64_t e, uint8_t *h);
++
+ int mm_fill(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e)
+ {
+     (void)mm;
+-    uint8_t *h = mm_h(s);
++    if (!mm_slot_mode()) return fill_run(v, s, e, mm_h(s));
++    MM_HOST_RUNS(a, n, h, s, e - s) {
++        int r = fill_run(v, a, a + n, (uint8_t *)(uintptr_t)h);
++        if (r) return r;
++    }
++    return 0;
++}
++
++/* One host-contiguous piece of mm_fill (ADR-0009 slot mode: the caller made it writable, so it has a host). */
++static int fill_run(const mm_vma *v, uint64_t s, uint64_t e, uint8_t *h)
++{
+     uint64_t n = e - s;
+     if (!v->bk || v->bk->kind != MB_FILE) {
+         memset(h, 0, n);
+@@ -601,7 +626,7 @@ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *i
+         if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, v->start, v->end);
+         if (v->vflags & VF_LOCKED) {
+             mm->locked_bytes -= v->end - v->start;
+-            munlock(mm_h(HP_DOWN(v->start)), HP_UP(v->end) - HP_DOWN(v->start));
++            MM_HOST_RUNS(a, n, h, HP_DOWN(v->start), HP_UP(v->end) - HP_DOWN(v->start)) munlock((void *)(uintptr_t)h, n);
+         }
+         if (v->bk && v->bk->kind == MB_SYSV) mm_shm_detach_vma(v);
+         mm_vma_free(v);
+@@ -722,15 +747,24 @@ static int host_map_shared(const struct mm_mapreq *rq)
+ {
+     uint64_t p = HP_DOWN(rq->addr), len = HP_UP(rq->addr + rq->len) - p;
+     int hp = mm_host_prot_of(rq->prot);
+-    void *want = mm_h(p), *r;
+-    if (rq->bk->kind == MB_SHANON)
+-        r = mmap(want, len, hp, MAP_SHARED | MAP_ANON | MAP_FIXED, -1, 0);
+-    else
+-        r = mmap(want, len, hp, MAP_SHARED | MAP_FIXED, rq->bk->host_fd, (off_t)(rq->pgoff + rq->bk->hbias - (rq->addr - p)));
+-    if (r == MAP_FAILED) {
+-        int64_t e = LKD_HOST_ERR();
+-        mm_host_reset(p, len);
+-        return (int)e;
++    /* ADR-0009 slot mode: the object goes run by run, each at its own offset. A shared anonymous object
++     * split over two runs would become two objects: refused until shared memory has a host object. */
++    int e0 = mm_host_ensure(p, len);
++    if (e0) return e0;
++    if (rq->bk->kind == MB_SHANON && mm_run(p, len) < len) return -LX_ENOMEM;
++    MM_HOST_RUNS(a, n, h, p, len) {
++        void *r;
++        if (rq->bk->kind == MB_SHANON)
++            r = mmap((void *)(uintptr_t)h, n, hp, MAP_SHARED | MAP_ANON | MAP_FIXED, -1, 0);
++        else
++            r = mmap((void *)(uintptr_t)h, n, hp, MAP_SHARED | MAP_FIXED, rq->bk->host_fd,
++                     (off_t)(rq->pgoff + rq->bk->hbias - (rq->addr - p) + (a - p)));
++        if (r == MAP_FAILED) {
++            int64_t e = LKD_HOST_ERR();
++            mm_host_reset(p, len);
++            return (int)e;
++        }
++        mm_host_file_replaced(h, n);
+     }
+     return 0;
+ }
+@@ -798,10 +832,17 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
+                 /* Run of whole host pages backed directly by the file, copy-on-write. */
+                 uint64_t q = p + mm_hps;
+                 while (q + mm_hps <= e && !page_has_vma(mm, q) && rq->pgoff + (q - s) < rq->bk->file_size) q += mm_hps;
+-                void *m = mmap(mm_h(p), q - p, mm_host_prot_of(rq->prot), MAP_PRIVATE | MAP_FIXED,
+-                               rq->bk->host_fd, (off_t)(fo + rq->bk->hbias));
+-                if (m == MAP_FAILED) {
+-                    r = (int)LKD_HOST_ERR();
++                r = mm_host_ensure(p, q - p); /* ADR-0009 slot mode: hosts first, then the file run by run */
++                MM_HOST_RUNS(a, n, h, p, r ? 0 : q - p) {
++                    void *m = mmap((void *)(uintptr_t)h, n, mm_host_prot_of(rq->prot), MAP_PRIVATE | MAP_FIXED,
++                                   rq->bk->host_fd, (off_t)(fo + (a - p) + rq->bk->hbias));
++                    if (m == MAP_FAILED) {
++                        r = (int)LKD_HOST_ERR();
++                        break;
++                    }
++                    mm_host_file_replaced(h, n);
++                }
++                if (r) {
+                     mm_host_reset(p, q - p);
+                     break;
+                 }
+@@ -840,7 +881,7 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
+         mm->locked_bytes += e - s;
+         if (!(nv->vflags & VF_LOCKONFAULT) && (rq->prot & (LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC))) {
+             mm_host_refresh(mm, s, e);
+-            mlock(mm_h(HP_DOWN(s)), HP_UP(e) - HP_DOWN(s)); /* populate and wire; MAP_LOCKED failures are not reported by Linux either */
++            MM_HOST_RUNS(a, n, h, HP_DOWN(s), HP_UP(e) - HP_DOWN(s)) mlock((void *)(uintptr_t)h, n); /* populate and wire; MAP_LOCKED failures are not reported by Linux either */
+         }
+     }
+     mm_merge_around(mm, s, e);
+@@ -1307,11 +1348,19 @@ static void vmflags(struct sbuf *b, const mm_vma *v)
+ 
+ /* Large VMAs (Wine reserves terabytes PROT_NONE): residency from the host VM regions, O(regions); the
+  * counts of a region that extends past the VMA are prorated by the overlap (documented approximation). */
++static uint64_t resident_host(uint64_t hs, uint64_t he, uint64_t *dirty);
++
+ static uint64_t resident_regions(const mm_vma *v, uint64_t *dirty)
+ {
+-    uint64_t res = 0, hs = (uint64_t)(uintptr_t)mm_h(v->start), he = (uint64_t)(uintptr_t)mm_h(v->end);
+-    mach_vm_address_t a = hs;
+     *dirty = 0;
++    return resident_host((uint64_t)(uintptr_t)mm_h(v->start), (uint64_t)(uintptr_t)mm_h(v->end), dirty);
++}
++
++/* Host range [hs, he), added to *dirty. */
++static uint64_t resident_host(uint64_t hs, uint64_t he, uint64_t *dirty)
++{
++    uint64_t res = 0;
++    mach_vm_address_t a = hs;
+     while (a < he) {
+         mach_vm_size_t sz = 0;
+         vm_region_extended_info_data_t info;
+@@ -1357,6 +1406,13 @@ static uint64_t resident_mincore(const mm_vma *v, uint64_t s, uint64_t e, uint64
+ static uint64_t resident_bytes(const mm_vma *v, uint64_t *dirty)
+ {
+     *dirty = 0;
++    if (mm_slot_mode()) {
++        /* ADR-0009: run by run; a run without host is not resident. Large runs keep the estimate. */
++        uint64_t res = 0;
++        MM_HOST_RUNS(a, n, h, HP_DOWN(v->start), HP_UP(v->end) - HP_DOWN(v->start))
++            res += n > (256ull << 20) ? resident_host(h, h + n, dirty) : resident_mincore(v, a, a + n, dirty);
++        return res;
++    }
+     if (v->end - v->start > (256ull << 20)) return resident_regions(v, dirty);
+     uint64_t res = 0, s = HP_DOWN(v->start), e = HP_UP(v->end);
+     uint64_t hs = (uint64_t)(uintptr_t)mm_h(s), he = (uint64_t)(uintptr_t)mm_h(e);
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index 7983861..3b24c5b 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -76,6 +76,7 @@ struct mm_backing {
+ #define VF_RANDOM      0x0800u
+ #define VF_SEQ         0x1000u
+ #define VF_MERGEABLE   0x2000u
++#define VF_STACK_HINT  0x4000u  /* guest MAP_STACK, internal backing policy */
+ #define VF_ACCOUNT_MASK (VF_SHARED | VF_HOSTSHARED | VF_MAYWRITE | VF_LOCKED | VF_LOCKONFAULT | VF_DONTFORK | \
+                          VF_WIPEONFORK | VF_DONTDUMP | VF_NORESERVE | VF_HUGEPAGE | VF_NOHUGEPAGE | VF_RANDOM | \
+                          VF_SEQ | VF_MERGEABLE)
+@@ -265,6 +266,7 @@ struct mm_window {
+     int reserved;
+     lkd_mm *owner;               /* the live address space (at most one) */
+ #ifdef LKD_MONO_PROCESS
++    struct gs_space *slots;      /* ADR-0009 slot mode: guest slot table of this address space, else NULL */
+     int heap_owned;
+     _Atomic uint64_t *watch_bits;
+     uint64_t watch_bytes;
+@@ -278,6 +280,10 @@ void mm_mono_select(struct mm_window *window);
+ #define mm_win (*mm_mono_window())
+ lkd_mm *mm_mono_clone(lkd_mm *parent);
+ void mm_mono_window_free(struct mm_window *w);
++void mm_mono_slots_free(struct mm_window *w); /* ADR-0009: destroys the slot table of w */
++/* remote.c: access the memory of another domain m from this thread (ptrace, /proc/<pid>/mem,
++ * process_vm_*), with the window of m selected for the copy and the caller's restored after. */
++int64_t mm_domain_rw(lkd_mm *m, uint64_t gva, void *buf, uint64_t n, int write, int force);
+ #else
+ extern struct mm_window mm_win;
+ #endif
+@@ -293,8 +299,39 @@ void mm_invalidate(uint64_t s, uint64_t len); /* ops->invalidate_code */
+ int mm_window_reserve(uint64_t want_host_base, uint64_t size, int identity);
+ void *mm_h(uint64_t g);                                      /* host pointer of guest address */
+ int mm_host_reset(uint64_t g, uint64_t len);                 /* fresh reservation (I1); host page aligned */
++int mm_host_clone(uint64_t dst, uint64_t src, uint64_t len, int copy, int inherit);
++void mm_host_file_replaced(uint64_t host, uint64_t len);
++int mm_swap_enabled(void);
++int mm_swap_candidate(const mm_vma *v);
++#ifdef LKD_MONO_PROCESS
++int mm_swap_page(uint64_t guest);
++int mm_swap_stat(uint64_t *disk);
++#endif
++enum mm_swap_mode { MM_SWAP_KEEP, MM_SWAP_ALLOW, MM_SWAP_ANON };
++int mm_host_protect_mode(uint64_t g, uint64_t len, int hprot, enum mm_swap_mode swap);
+ int mm_host_protect(uint64_t g, uint64_t len, int hprot);    /* host page aligned */
+ int mm_host_prot_of(uint32_t lxprot);                        /* guest prot -> host prot bits */
++/* ADR-0009 slot mode (LKD_MONO_PROCESS): host addresses exist only for guest slots that were given one, and
++ * two neighbouring guest slots are host-contiguous only when the table says so. Every host operation on a
++ * guest range goes run by run: mm_run(g, len) is the length of the run at g (host-contiguous bytes, or
++ * bytes without host), at most len; mm_h(g) is NULL in a run without host. In a linear window both are
++ * trivial (one run). mm_host_ensure gives a host to every slot of the range (before mapping a host object
++ * there); mm_host_protect does it itself for any access. */
++int mm_slot_mode(void);
++uint64_t mm_run(uint64_t g, uint64_t len);
++int mm_host_ensure(uint64_t g, uint64_t len);
++/* Watch bitmap index of the host page of guest page g (slot mode: by host page of the reserve), or
++ * UINT64_MAX when g has no host. */
++uint64_t mm_watch_index(uint64_t g);
++uint64_t mm_watch_pages(void);                               /* bitmap size, in host pages */
++void mm_slot_log_usage(const char *why);                      /* slot mode: log the reserve use */
++int mm_host_remap(uint64_t dst_g, uint64_t src_g, uint64_t len, int copy, int inherit);
++int mm_host_map_file(uint64_t g, uint64_t len, int hprot, int flags, int fd, uint64_t off);
++/* Host runs of [g0, g0 + len0): a is the guest address of the run, n its length, h (uint64_t) its host
++ * address; runs without host are skipped. One iteration in a linear window. */
++#define MM_HOST_RUNS(a, n, h, g0, len0)                                                                      \
++    for (uint64_t a = (g0), n = 0, h = 0, a##_end = (g0) + (len0); a < a##_end; a += n)                    \
++        if ((n = mm_run(a, a##_end - a)), !(h = (uint64_t)(uintptr_t)mm_h(a))) continue; else
+ 
+ /* ---- mm.c internals shared with the syscall files ---------------------------------------------- */
+ void mm_wlock(lkd_mm *mm);       /* VMA write lock (rank 90), held only around tree mutations */
+diff --git a/lkd/src/mm/mono.c b/lkd/src/mm/mono.c
+index 6e75bde..6664ff0 100644
+--- a/lkd/src/mm/mono.c
++++ b/lkd/src/mm/mono.c
+@@ -4,30 +4,85 @@
+ #ifdef LKD_MONO_PROCESS
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
++#include <stdlib.h>
+ #include <sys/mman.h>
++#include <time.h>
+ #include "mm_priv.h"
++#include "guest_slots.h"
+ 
+ static _Atomic unsigned domains = 1;
+ #define MONO_MAX_DOMAINS 16u /* simultaneously retained domains */
+-#define MONO_MAX_FORK_BYTES (64ull << 20)
++/* Accessible bytes a fork may copy (copy-on-write remap). Inaccessible VMAs (Wine reserves gigabytes PROT_NONE
++ * below 2 GiB) hold no data and are not counted: the 64 MiB of every VMA refused wineserver's first fork
++ * (obelisk-ios, ADR-0009 amendment of ADR-0005). In slot mode there is no byte limit by default: the copy
++ * costs child slots of the shared reserve, and fork fails with ENOMEM only when the reserve has none left,
++ * as Linux fails a fork it cannot account for. Rocket League (more than 1 GiB accessible) forks to start a
++ * child process. LKD_MONO_FORK_MB sets a limit in both modes. */
++#define MONO_MAX_FORK_BYTES_DEFAULT (1024ull << 20)
++static uint64_t fork_limit(int slot_mode)
++{
++    static uint64_t env_limit;
++    static int env_read;
++    if (!env_read) {
++        const char *e = getenv("LKD_MONO_FORK_MB");
++        uint64_t mb = e ? strtoull(e, NULL, 10) : 0;
++        env_limit = mb ? mb << 20 : 0;
++        env_read = 1;
++    }
++    if (env_limit) return env_limit;
++    return slot_mode ? UINT64_MAX : MONO_MAX_FORK_BYTES_DEFAULT;
++}
++
++/* ADR-0009 slot mode: copy [lo, hi) of the parent into the child run by run. Parent runs without host
++ * (PROT_NONE only) stay without host in the child; the others get child slots first, then each piece
++ * common to a parent run and a child run is remapped like a linear window. */
++static int clone_slots(struct mm_window *from, struct mm_window *to, uint64_t lo, uint64_t hi, int shared)
++{
++    for (uint64_t a = lo, n; a < hi; a += n) {
++        char *src = gs_g2h(from->slots, a);
++        if (!src) {
++            uint64_t next = gs_next_hosted(from->slots, a);
++            n = (next < hi ? next : hi) - a;
++            continue;
++        }
++        n = gs_contig(from->slots, a, hi - a);
++        if (gs_map(to->slots, a, n)) return -1;
++        uint64_t m = gs_contig(to->slots, a, n);
++        if (m < n) n = m;
++        uint64_t dest = (uint64_t)(uintptr_t)gs_g2h(to->slots, a);
++        if (mm_host_clone(dest, (uint64_t)(uintptr_t)src, n, !shared, shared ? VM_INHERIT_SHARE : VM_INHERIT_COPY))
++            return -1;
++    }
++    return 0;
++}
+ 
+ lkd_mm *mm_mono_clone(lkd_mm *parent)
+ {
+     if (!parent) return NULL;
+     struct mm_window *saved = mm_mono_window();
+     if (saved != parent->window) { errno = ENOTSUP; return NULL; }
+-    uint64_t total = 0;
++    uint64_t total = 0, limit = fork_limit(saved->slots != NULL);
++    int report_swap = saved->slots && mm_swap_enabled();
++    struct timespec started;
++    if (report_swap) clock_gettime(CLOCK_MONOTONIC, &started);
+     mm_lock(parent);
+     for (mm_vma *v = vt_first(&parent->vt); v; v = vt_next(&parent->vt, v)) {
+         if (v->vflags & (VF_DONTFORK | VF_WIPEONFORK)) {
++            lkd_log("mono: fork refused: DONTFORK/WIPEONFORK VMA 0x%llx-0x%llx", (unsigned long long)v->start,
++                    (unsigned long long)v->end);
+             mm_unlock(parent); errno = ENOTSUP; return NULL;
+         }
+-        if (v->end - v->start > MONO_MAX_FORK_BYTES - total) {
++        if (!v->prot) continue; /* nothing to copy-on-write: no data */
++        if (v->end - v->start > limit - total) {
++            lkd_log("mono: fork refused: more than %llu MiB of accessible VMAs to copy (VMA 0x%llx-0x%llx, %llu MiB "
++                    "before it)", (unsigned long long)(limit >> 20), (unsigned long long)v->start,
++                    (unsigned long long)v->end, (unsigned long long)(total >> 20));
+             mm_unlock(parent); errno = ENOMEM; return NULL;
+         }
+         total += v->end - v->start;
+     }
+     if (atomic_fetch_add(&domains, 1) >= MONO_MAX_DOMAINS) {
++        lkd_log("mono: fork refused: %u domains retained", MONO_MAX_DOMAINS);
+         atomic_fetch_sub(&domains, 1); mm_unlock(parent); errno = EAGAIN; return NULL;
+     }
+     struct mm_window *window = calloc(1, sizeof *window);
+@@ -48,6 +103,15 @@ lkd_mm *mm_mono_clone(lkd_mm *parent)
+         nv->vflags &= ~(VF_LOCKED | VF_LOCKONFAULT);
+         vt_insert(&child->vt, nv);
+         uint64_t lo = HP_DOWN(v->start), hi = HP_UP(v->end);
++        if (window->slots) {
++            if (clone_slots(saved, window, lo, hi, (v->vflags & VF_SHARED) != 0)) {
++                lkd_log("mono: fork: cannot copy VMA 0x%llx-0x%llx into the child's slots", (unsigned long long)v->start,
++                        (unsigned long long)v->end);
++                mm_slot_log_usage("fork");
++                goto fail;
++            }
++            continue;
++        }
+         mach_vm_address_t dest = window->host_lo + lo;
+         vm_prot_t cur, max;
+         kern_return_t k = mach_vm_remap(mach_task_self(), &dest, hi - lo, 0,
+@@ -59,13 +123,22 @@ lkd_mm *mm_mono_clone(lkd_mm *parent)
+         mm_host_refresh(child, v->start, v->end);
+     mm_mono_select(saved);
+     mm_unlock(parent);
++    if (report_swap) {
++        struct timespec finished;
++        clock_gettime(CLOCK_MONOTONIC, &finished);
++        int64_t us = (finished.tv_sec - started.tv_sec) * 1000000ll + (finished.tv_nsec - started.tv_nsec) / 1000;
++        lkd_log("mm: slots: swap fork accessible_bytes=%llu elapsed_us=%lld",
++                (unsigned long long)total, (long long)us);
++    }
+     return child;
+ fail:
+     if (child) {
+         lkd_mm_put(child); /* also frees its window and admission slot */
+         window = NULL;
+     }
+-    if (window && window->reserved)
++    if (window && window->slots)
++        mm_mono_slots_free(window);
++    else if (window && window->reserved)
+         mach_vm_deallocate(mach_task_self(), window->host_lo, window->size);
+     /* Failed windows have no worker which could retain their binding. */
+     if (window && window->watch_bits) munmap((void *)window->watch_bits, window->watch_bytes);
+@@ -113,7 +186,9 @@ unsigned lkd_mono_live_windows(void) { return atomic_load(&domains); }
+ 
+ void mm_mono_window_free(struct mm_window *w)
+ {
+-    if (w->reserved && mach_vm_deallocate(mach_task_self(), w->host_lo, w->size) != KERN_SUCCESS)
++    if (w->slots)
++        mm_mono_slots_free(w); /* gives the slots back to the shared reserve */
++    else if (w->reserved && mach_vm_deallocate(mach_task_self(), w->host_lo, w->size) != KERN_SUCCESS)
+         abort(); /* never report a reclaimed window while it is still mapped */
+     if (w->watch_bits) munmap((void *)w->watch_bits, w->watch_bytes);
+     if (w->watch_ready) pthread_mutex_destroy(&w->watch_lock);
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+index 4578fc3..ce21d4c 100644
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -67,8 +67,8 @@ static int expand(lkd_mm *mm, mm_vma *v, uint64_t delta, struct mm_inval *iv)
+         if (HP_UP(e) > HP_UP(s)) {
+             /* file: map the additional host pages of the file */
+             uint64_t hs = HP_UP(s), off = v->pgoff + v->bk->hbias + (hs - v->start);
+-            void *p = mmap(mm_h(hs), HP_UP(e) - hs, mm_host_prot_of(v->prot), MAP_SHARED | MAP_FIXED, v->bk->host_fd, (off_t)off);
+-            if (p == MAP_FAILED) { int64_t r = LKD_HOST_ERR(); mm_host_reset(hs, HP_UP(e) - hs); return (int)r; }
++            int r = mm_host_map_file(hs, HP_UP(e) - hs, mm_host_prot_of(v->prot), MAP_SHARED, v->bk->host_fd, off);
++            if (r) { mm_host_reset(hs, HP_UP(e) - hs); return r; }
+         }
+         mm_wlock_range(mm, v->start, e);
+         vt_set_end(&mm->vt, v, e);
+@@ -103,12 +103,7 @@ static int move_private(lkd_mm *mm, uint64_t old, uint64_t nw, uint64_t len)
+                 if (o && o->start < q + mm_hps) break;
+                 q += mm_hps;
+             }
+-            mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)mm_h(p);
+-            vm_prot_t cur, max;
+-            kern_return_t kr = mach_vm_remap(mach_task_self(), &target, q - p, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+-                                             mach_task_self(), (mach_vm_address_t)(uintptr_t)mm_h(src), TRUE, &cur, &max,
+-                                             VM_INHERIT_COPY);
+-            if (kr != KERN_SUCCESS) return -LX_ENOMEM;
++            if (mm_host_remap(p, src, q - p, TRUE, VM_INHERIT_COPY)) return -LX_ENOMEM;
+             d = q;
+             continue;
+         }
+@@ -123,12 +118,7 @@ static int move_shared(uint64_t old, uint64_t nw, uint64_t len)
+ {
+     /* host pages touched by [old, old+len); old and nw have the same position inside their host page */
+     uint64_t so = HP_DOWN(old), n = HP_UP(old + len) - so;
+-    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)mm_h(HP_DOWN(nw));
+-    vm_prot_t cur, max;
+-    kern_return_t kr = mach_vm_remap(mach_task_self(), &target, n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+-                                     mach_task_self(), (mach_vm_address_t)(uintptr_t)mm_h(so), FALSE, &cur, &max,
+-                                     VM_INHERIT_SHARE);
+-    return kr == KERN_SUCCESS ? 0 : -LX_ENOMEM;
++    return mm_host_remap(HP_DOWN(nw), so, n, FALSE, VM_INHERIT_SHARE) ? -LX_ENOMEM : 0;
+ }
+ 
+ /* move_vma. [addr, addr+old_len) lies inside v; the destination range is free. */
+@@ -158,9 +148,7 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
+         r = move_shared(addr, nw, old_len > new_len ? new_len : old_len);
+         if (!r && v->bk->kind == MB_FILE && HP_UP(nw + new_len) > HP_UP(nw + old_len)) {
+             uint64_t hsx = HP_UP(nw + old_len), off = nv->pgoff + v->bk->hbias + (hsx - nw);
+-            void *p = mmap(mm_h(hsx), HP_UP(nw + new_len) - hsx, mm_host_prot_of(v->prot), MAP_SHARED | MAP_FIXED,
+-                           v->bk->host_fd, (off_t)off);
+-            if (p == MAP_FAILED) r = (int)LKD_HOST_ERR();
++            r = mm_host_map_file(hsx, HP_UP(nw + new_len) - hsx, mm_host_prot_of(v->prot), MAP_SHARED, v->bk->host_fd, off);
+         }
+     } else {
+         mm_watch_lock();
+@@ -186,7 +174,7 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
+     if (nv->vflags & VF_LOCKED) {
+         mm->locked_bytes += new_len;
+         mm_host_refresh(mm, nw, nw + new_len);
+-        mlock(mm_h(HP_DOWN(nw)), HP_UP(nw + new_len) - HP_DOWN(nw));
++        MM_HOST_RUNS(a, n, h, HP_DOWN(nw), HP_UP(nw + new_len) - HP_DOWN(nw)) mlock((void *)(uintptr_t)h, n);
+     }
+     if (v->prot & LX_PROT_EXEC) {
+         mm_inval_add(iv, addr, addr + old_len);
+@@ -200,7 +188,7 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
+         mm_vma *o = vt_find(&mm->vt, addr);
+         if (o->vflags & VF_LOCKED) {
+             mm->locked_bytes -= old_len;
+-            munlock(mm_h(HP_DOWN(addr)), HP_UP(addr + old_len) - HP_DOWN(addr));
++            MM_HOST_RUNS(a, n, h, HP_DOWN(addr), HP_UP(addr + old_len) - HP_DOWN(addr)) munlock((void *)(uintptr_t)h, n);
+             o->vflags &= ~(VF_LOCKED | VF_LOCKONFAULT);
+         }
+         if (!hs) {
+diff --git a/lkd/src/mm/remote.c b/lkd/src/mm/remote.c
+index 72bb011..b1d3884 100644
+--- a/lkd/src/mm/remote.c
++++ b/lkd/src/mm/remote.c
+@@ -275,14 +275,66 @@ out:
+     return txt;
+ }
+ 
+-/* Resolve a guest pid: 0 = this process, > 0 host pid of another process, < 0 error. */
++#ifdef LKD_MONO_PROCESS
++/* Mono (ADR-0005, ADR-0009): every guest process is a domain of this host process, so a host pid no
++ * longer identifies an mm. The target domain's memory is reached directly: hold its mm, select its
++ * window (slot table) on this thread for the copy, then restore the caller's. This is access_process_vm
++ * as Linux does it for ptrace PEEK/POKE, /proc/<pid>/mem and process_vm_readv/writev (obelisk-ios,
++ * private patch: wineserver reads and writes client memory this way). */
++#define RESOLVE_DOMAIN 1
++
++static lkd_mm *domain_hold(int32_t pid)
++{
++    lkd_task *tt = lkd_task_lookup(pid);
++    if (!tt) return NULL;
++    lkd_mm *m = lkd_mono_hold_mm(tt);
++    lkd_task_put(tt);
++    if (m && !m->window) { lkd_mono_drop_mm(m); m = NULL; }
++    return m;
++}
++
++int64_t mm_domain_rw(lkd_mm *m, uint64_t gva, void *buf, uint64_t n, int write, int force)
++{
++    if (!m || !m->window) return -LX_ESRCH;
++    struct mm_window *prev = mm_mono_window();
++    mm_mono_select(m->window);
++    int64_t r = mm_local_rw(m, gva, buf, n, write, force);
++    mm_mono_select(prev);
++    return r;
++}
++
++static int64_t domain_rw(int32_t pid, uint64_t gva, void *buf, uint64_t n, int write, int force)
++{
++    lkd_mm *m = domain_hold(pid);
++    if (!m) return -LX_ESRCH;
++    int64_t r = mm_domain_rw(m, gva, buf, n, write, force);
++    lkd_mono_drop_mm(m);
++    return r;
++}
++
++static char *domain_maps(int32_t pid, size_t *len_out, int *err)
++{
++    lkd_mm *m = domain_hold(pid);
++    if (!m) { *err = -LX_ESRCH; return NULL; }
++    struct mm_window *prev = mm_mono_window();
++    mm_mono_select(m->window);
++    char *t = lkd_mm_render_maps(m, len_out);
++    mm_mono_select(prev);
++    lkd_mono_drop_mm(m);
++    *err = t ? 0 : -LX_ENOMEM;
++    return t;
++}
++#endif
++
++/* Resolve a guest pid: 0 = this process, > 0 host pid of another process (in mono: RESOLVE_DOMAIN,
++ * another domain of this host process), < 0 error. */
+ static int64_t resolve(int32_t pid)
+ {
+     lkd_task *t = lkd_current();
+     if (t && t->proc && t->proc->pid == pid) return 0;
+ #ifdef LKD_MONO_PROCESS
+-    /* A host pid no longer identifies an mm. Do not silently target the caller. */
+-    return -LX_ENOSYS;
++    if (pid <= 0) return -LX_ESRCH;
++    return RESOLVE_DOMAIN;
+ #endif
+     lkd_proc_info *info = malloc(sizeof *info);
+     if (!info) return -LX_ENOMEM;
+@@ -298,7 +350,11 @@ static int64_t rw_pid(int32_t pid, uint64_t gva, void *buf, uint64_t n, int writ
+     int64_t hp = resolve(pid);
+     if (hp < 0) return hp;
+     if (hp == 0) return mm_local_rw(mm_win.owner, gva, buf, n, write, force);
++#ifdef LKD_MONO_PROCESS
++    return domain_rw(pid, gva, buf, n, write, force);
++#else
+     return mm_remote_rw_host((pid_t)hp, gva, buf, n, write, force);
++#endif
+ }
+ 
+ /* ptrace PEEK/POKE and /proc/<pid>/mem semantics (FOLL_FORCE). */
+@@ -320,7 +376,11 @@ char *lkd_mm_remote_render_maps(int32_t pid, size_t *len_out, int *err)
+         *err = t ? 0 : (mm_win.owner ? -LX_ENOMEM : -LX_ESRCH);
+         return t;
+     }
++#ifdef LKD_MONO_PROCESS
++    return domain_maps(pid, len_out, err);
++#else
+     return mm_remote_maps_host((pid_t)hp, len_out, err);
++#endif
+ }
+ 
+ /* ---- process_vm_readv / process_vm_writev (mm/process_vm_access.c) ------------------------------- */
+@@ -340,6 +400,17 @@ static int64_t load_iov(uint64_t gva, uint64_t cnt, struct lx_iovec **out)
+     return 0;
+ }
+ 
++static int64_t vm_rw_other(int64_t hp, int32_t pid, uint64_t gva, void *buf, uint64_t n, int write)
++{
++#ifdef LKD_MONO_PROCESS
++    (void)hp;
++    return domain_rw(pid, gva, buf, n, write, 0);
++#else
++    (void)pid;
++    return mm_remote_rw_host((pid_t)hp, gva, buf, n, write, 0);
++#endif
++}
++
+ static int64_t process_vm_rw(lkd_task *t, const lkd_sysreq *rq, int write)
+ {
+     int32_t pid = LKD_ARGI(0);
+@@ -380,10 +451,10 @@ static int64_t process_vm_rw(lkd_task *t, const lkd_sysreq *rq, int write)
+             int64_t n;
+             if (write) {
+                 if (lkd_user_read(lv[li].iov_base + loff, buf, c)) { r = -LX_EFAULT; break; }
+-                n = hp ? mm_remote_rw_host((pid_t)hp, rv[ri].iov_base + roff, buf, c, 1, 0)
++                n = hp ? vm_rw_other(hp, pid, rv[ri].iov_base + roff, buf, c, 1)
+                        : mm_local_rw(mm_win.owner, rv[ri].iov_base + roff, buf, c, 1, 0);
+             } else {
+-                n = hp ? mm_remote_rw_host((pid_t)hp, rv[ri].iov_base + roff, buf, c, 0, 0)
++                n = hp ? vm_rw_other(hp, pid, rv[ri].iov_base + roff, buf, c, 0)
+                        : mm_local_rw(mm_win.owner, rv[ri].iov_base + roff, buf, c, 0, 0);
+                 if (n > 0 && lkd_user_write(lv[li].iov_base + loff, buf, (size_t)n)) { r = -LX_EFAULT; break; }
+             }
+diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
+index e6ef62d..5476be5 100644
+--- a/lkd/src/mm/sys.c
++++ b/lkd/src/mm/sys.c
+@@ -227,6 +227,7 @@ static int64_t do_mmap(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t len, uin
+         }
+         if (hostshared && !(bk = shared_anon_backing(alen))) return -LX_ENOMEM;
+     }
++    if (mm_swap_enabled() && (flags & LX_MAP_STACK)) vflags |= VF_STACK_HINT;
+     struct mm_mapreq rq = {
+         .addr = addr, .len = alen, .prot = prot, .lxflags = flags, .vflags = vflags, .bk = bk, .pgoff = off,
+         .label = bk ? NULL : name, .lkind = bk ? LBL_NONE : label_kind(name), .fixed = fixed,
+@@ -466,7 +467,7 @@ static int madvise_one(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t s, uint64_t
+         if (v->bk->kind == MB_FILE) return -LX_EOPNOTSUPP; /* hole punching of host files is not done */
+         mm_watch_lock();
+         if (mm_temp_access(mm, s, e, 1)) { mm_watch_unlock(); return -LX_EIO; }
+-        memset(mm_h(s), 0, e - s); /* shmem_fallocate(PUNCH_HOLE): the range reads zeros everywhere */
++        MM_HOST_RUNS(a, n, h, s, e - s) memset((void *)(uintptr_t)h, 0, n); /* shmem_fallocate(PUNCH_HOLE): the range reads zeros everywhere */
+         mm_host_refresh(mm, s, e);
+         mm_watch_unlock();
+         if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+@@ -569,7 +570,12 @@ LKD_SYSCALL(mincore)
+         if (n > vmax) n = vmax;
+         char hv[256 / 4 + 2];
+         uint64_t hs = HP_DOWN(start), he = HP_UP(start + n * GP);
+-        int r = mincore(mm_h(hs), he - hs, hv);
++        int r = 0;
++        memset(hv, 0, sizeof hv); /* ADR-0009 slot mode: a run without host is not resident */
++        MM_HOST_RUNS(a, m, h, hs, he - hs) {
++            r = mincore((void *)(uintptr_t)h, m, hv + (a - hs) / mm_hps);
++            if (r < 0) break;
++        }
+         mm_unlock(mm);
+         if (r < 0) return LKD_HOST_ERR();
+         for (uint64_t i = 0; i < n; i++) {
+@@ -613,7 +619,10 @@ LKD_SYSCALL(msync)
+         uint64_t fend = v->end < end ? v->end : end;
+         if ((flags & LX_MS_INVALIDATE) && (v->vflags & VF_LOCKED)) { err = -LX_EBUSY; break; }
+         if ((flags & LX_MS_SYNC) && v->bk && v->bk->kind == MB_FILE && (v->vflags & VF_SHARED)) {
+-            if (msync(mm_h(HP_DOWN(start)), HP_UP(fend) - HP_DOWN(start), MS_SYNC) < 0) { err = (int)LKD_HOST_ERR(); break; }
++            MM_HOST_RUNS(a, n, h, HP_DOWN(start), HP_UP(fend) - HP_DOWN(start)) {
++                if (msync((void *)(uintptr_t)h, n, MS_SYNC) < 0) { err = (int)LKD_HOST_ERR(); break; }
++            }
++            if (err) break;
+             if (fsync(v->bk->host_fd) < 0) { err = (int)LKD_HOST_ERR(); break; }
+         }
+         start = fend;
+@@ -639,8 +648,11 @@ static int lock_range(lkd_mm *mm, uint64_t s, uint64_t e, uint32_t lockflags)
+         if (lockflags & VF_LOCKED) {
+             if (!was && !(lockflags & VF_LOCKONFAULT) && v->prot) {
+                 /* populate and wire the host pages (__mm_populate); an honest failure if the host refuses */
+-                if (mlock(mm_h(HP_DOWN(v->start)), HP_UP(v->end) - HP_DOWN(v->start)) < 0) {
+-                    int64_t err = LKD_HOST_ERR();
++                int64_t err = 0;
++                MM_HOST_RUNS(a, n, h, HP_DOWN(v->start), HP_UP(v->end) - HP_DOWN(v->start)) {
++                    if (mlock((void *)(uintptr_t)h, n) < 0) { err = LKD_HOST_ERR(); break; }
++                }
++                if (err) {
+                     mm_merge_around(mm, s, e);
+                     return err == -LX_ENOMEM ? -LX_ENOMEM : -LX_EAGAIN;
+                 }
+@@ -650,7 +662,7 @@ static int lock_range(lkd_mm *mm, uint64_t s, uint64_t e, uint32_t lockflags)
+         } else {
+             if (was) {
+                 mm->locked_bytes -= sz;
+-                munlock(mm_h(HP_DOWN(v->start)), HP_UP(v->end) - HP_DOWN(v->start));
++                MM_HOST_RUNS(a, n, h, HP_DOWN(v->start), HP_UP(v->end) - HP_DOWN(v->start)) munlock((void *)(uintptr_t)h, n);
+             }
+             v->vflags &= ~(VF_LOCKED | VF_LOCKONFAULT);
+         }
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+index dd7220e..0db1c85 100644
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -77,7 +77,7 @@ int mm_watch_init(void)
+ {
+     if (!wlk_ready) wlk_init();
+     if (wbits) return 0;
+-    uint64_t pages = mm_win.size / mm_hps;
++    uint64_t pages = mm_watch_pages(); /* slot mode: host pages of the shared reserve */
+     wbits_bytes = HP_UP(((pages + 63) / 64) * 8);
+     void *p = bitmap_map(NULL);
+     if (p == MAP_FAILED) return (int)LKD_HOST_ERR();
+@@ -85,8 +85,13 @@ int mm_watch_init(void)
+     return 0;
+ }
+ 
+-static int in_window(uint64_t g) { return mm_win.reserved && g >= mm_win.g_lo && g < mm_win.g_hi; }
+-static uint64_t idx(uint64_t g) { return (g - mm_win.g_lo) / mm_hps; }
++/* ADR-0009 slot mode: the bitmap is indexed by host page of the reserve (a guest page without host is never
++ * watched: it holds no code), so it stays small whatever the guest layout. */
++static int in_window(uint64_t g)
++{
++    return mm_win.reserved && g >= mm_win.g_lo && g < mm_win.g_hi && mm_watch_index(g) != UINT64_MAX;
++}
++static uint64_t idx(uint64_t g) { return mm_watch_index(g); }
+ 
+ int mm_watched(uint64_t p)
+ {
+@@ -111,13 +116,27 @@ int mm_unwatch_bit(uint64_t p)
+ /* Clear the watch of host pages [p, q), any size: whole bitmap pages (16 KiB of bitmap = 2 GiB of guest
+  * space) are replaced by fresh zero memory, the edges are cleared word by word without touching words
+  * that are already zero (an untouched bitmap page stays unallocated). */
++static void unwatch_bits(uint64_t i, uint64_t n);
++
+ void mm_unwatch_range(uint64_t p, uint64_t q)
+ {
+     if (!wbits || p >= q) return;
+     if (p < mm_win.g_lo) p = mm_win.g_lo;
+     if (q > mm_win.g_hi) q = mm_win.g_hi;
+     if (p >= q) return;
+-    uint64_t i = idx(p), n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps;
++    if (mm_slot_mode()) {
++        for (uint64_t a = p, len; a < q; a += len) {
++            len = mm_run(a, q - a);
++            if (mm_h(a)) unwatch_bits(idx(a), idx(a) + (len + mm_hps - 1) / mm_hps);
++        }
++        return;
++    }
++    unwatch_bits(idx(p), (q - mm_win.g_lo + mm_hps - 1) / mm_hps);
++}
++
++/* Bits [i, n) of the bitmap. */
++static void unwatch_bits(uint64_t i, uint64_t n)
++{
+     const uint64_t bpp = mm_hps * 8; /* bits per bitmap page */
+     while (i < n) {
+         if ((i & (bpp - 1)) == 0 && n - i >= bpp) {
+@@ -138,19 +157,39 @@ void mm_unwatch_range(uint64_t p, uint64_t q)
+ }
+ 
+ /* First watched host page in [p, q), or q. Zero words are skipped 64 pages at a time. */
++static uint64_t next_bit(uint64_t i, uint64_t n);
++
+ uint64_t mm_next_watched(uint64_t p, uint64_t q)
+ {
+     if (!wbits || p >= q) return q;
+-    uint64_t i = idx(p), n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps;
++    if (mm_slot_mode()) {
++        for (uint64_t a = p, len; a < q; a += len) {
++            len = mm_run(a, q - a);
++            if (!mm_h(a)) continue;
++            uint64_t i0 = idx(a), n = i0 + (len + mm_hps - 1) / mm_hps, i = next_bit(i0, n);
++            if (i < n) {
++                uint64_t r = a + (i - i0) * mm_hps;
++                return r < q ? r : q;
++            }
++        }
++        return q;
++    }
++    uint64_t n = (q - mm_win.g_lo + mm_hps - 1) / mm_hps, i = next_bit(idx(p), n);
++    if (i >= n) return q;
++    uint64_t r = mm_win.g_lo + i * mm_hps;
++    return r < q ? r : q;
++}
++
++/* First set bit in [i, n), or n. */
++static uint64_t next_bit(uint64_t i, uint64_t n)
++{
+     while (i < n) {
+         uint64_t w = atomic_load_explicit(&wbits[i >> 6], memory_order_acquire) >> (i & 63);
+         if (!w) { i = (i | 63) + 1; continue; }
+         i += (uint64_t)__builtin_ctzll(w);
+         break;
+     }
+-    if (i >= n) return q;
+-    uint64_t r = mm_win.g_lo + i * mm_hps;
+-    return r < q ? r : q;
++    return i < n ? i : n;
+ }
+ 
+ /* Drop every watch (fork child, exec): a fresh zero bitmap at the same address. */
+@@ -226,7 +265,7 @@ int mm_alias_pages(lkd_mm *mm, uint64_t p, uint64_t *out, int cap)
+ /* Watch lock held. */
+ static void watch_page(lkd_mm *mm, uint64_t p)
+ {
+-    if (set_bit(p)) return;
++    if (idx(p) == UINT64_MAX || set_bit(p)) return; /* slot mode: a page without host holds no code */
+     mm_host_protect(p, mm_hps, wanted_prot(mm, p));
+ }
+ 
+@@ -320,6 +359,7 @@ int lkd_mm_watch_code(uint64_t gva, uint64_t len)
+ static int host_prot_now(uint64_t p)
+ {
+     mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)mm_h(p);
++    if (!a) return -1; /* slot mode: no host */
+     mach_vm_size_t sz = 0;
+     vm_region_basic_info_data_64_t info;
+     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+diff --git a/lkd/src/mm/window.c b/lkd/src/mm/window.c
+index 3b8530a..ca6607c 100644
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -14,9 +14,206 @@
+ #include <unistd.h>
+ 
+ #include "mm_priv.h"
++#ifdef LKD_MONO_PROCESS
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <sys/stat.h>
++#include "guest_slots.h"
++#endif
+ 
+ uint64_t mm_hps = 16384;
+ #ifdef LKD_MONO_PROCESS
++/* ADR-0009: one host reserve for every slot-mode address space of the process (created on first use). */
++static gs_pool *slot_pool;
++static pthread_mutex_t slot_pool_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* Offsets are relative to the host reserve. A page belongs to only one slot owner at a time.
++ * The VMA locks serialize transitions within an owner, the swap lock serializes accounting
++ * across owners. The backing and bitmap, once installed, live as long as the reserve. */
++static struct {
++    pthread_mutex_t lock;
++    int fd;
++    uint64_t limit, minimum, used;
++    uint8_t *bits;
++    int disabled;
++} slot_swap = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
++
++static uint64_t swap_mib(const char *name, uint64_t fallback)
++{
++    const char *value = getenv(name);
++    if (!value || *value < '0' || *value > '9') return fallback;
++    char *end;
++    unsigned long long mib = strtoull(value, &end, 10);
++    return !*end && mib <= (UINT64_MAX >> 20) ? (uint64_t)mib << 20 : fallback;
++}
++
++static void slot_swap_init(void)
++{
++    uint64_t limit = swap_mib("LKD_SWAP_MB", 0);
++    if (!limit) return;
++    uint64_t size = gs_pool_slots(slot_pool) << gs_pool_shift(slot_pool);
++    const char *tmp = getenv("TMPDIR");
++    if (!tmp || !*tmp) tmp = "/tmp";
++    char name[PATH_MAX];
++    int n = snprintf(name, sizeof name, "%s/obelisk-swap.XXXXXX", tmp);
++    if (n < 0 || (size_t)n >= sizeof name) {
++        lkd_log("mm: slots: swap disabled: temporary path too long");
++        return;
++    }
++    int fd = mkstemp(name);
++    if (fd < 0) {
++        lkd_log("mm: slots: swap disabled: cannot create backing (%d)", errno);
++        return;
++    }
++    struct fpunchhole probe = { .fp_length = (off_t)mm_hps };
++    if (unlink(name) || fcntl(fd, F_SETFD, FD_CLOEXEC) || ftruncate(fd, (off_t)size) ||
++        fcntl(fd, F_PUNCHHOLE, &probe)) {
++        lkd_log("mm: slots: swap disabled: cannot prepare backing (%d)", errno);
++        close(fd);
++        return;
++    }
++    uint8_t *bits = calloc((size / mm_hps + 7) / 8, 1);
++    if (!bits) {
++        lkd_log("mm: slots: swap disabled: cannot allocate bitmap");
++        close(fd);
++        return;
++    }
++    slot_swap.fd = fd;
++    slot_swap.limit = limit < size ? limit : size;
++    slot_swap.minimum = swap_mib("LKD_SWAP_MIN_MB", 8ull << 20);
++    slot_swap.bits = bits;
++    lkd_log("mm: slots: swap active: %llu MiB, minimum %llu MiB",
++            (unsigned long long)(slot_swap.limit >> 20), (unsigned long long)(slot_swap.minimum >> 20));
++}
++
++static uint64_t swap_offset(uint64_t host) { return host - gs_pool_base(slot_pool); }
++
++static unsigned swap_marked(uint64_t offset)
++{
++    uint64_t p = offset / mm_hps;
++    return (slot_swap.bits[p / 8] >> (p % 8)) & 1u;
++}
++
++static void swap_mark(uint64_t offset, uint64_t len, int marked)
++{
++    for (uint64_t p = offset / mm_hps, end = (offset + len) / mm_hps; p < end; ++p) {
++        if (marked) slot_swap.bits[p / 8] |= 1u << (p % 8);
++        else slot_swap.bits[p / 8] &= ~(1u << (p % 8));
++    }
++    if (marked) slot_swap.used += len;
++    else slot_swap.used -= len;
++}
++
++static uint64_t swap_run(uint64_t offset, uint64_t len, unsigned marked)
++{
++    uint64_t n = mm_hps;
++    while (n < len && swap_marked(offset + n) == marked) n += mm_hps;
++    return n;
++}
++
++/* Called after removal/replacement of the guest projection, or before destroying its owner.
++ * If storage reclamation fails, disable fresh projections to prevent stale bytes reappearing. */
++static int empty_range(uint64_t host, uint64_t size);
++
++static void swap_punch(uint64_t offset, uint64_t len)
++{
++    struct fpunchhole hole = { .fp_offset = (off_t)offset, .fp_length = (off_t)len };
++    if (fcntl(slot_swap.fd, F_PUNCHHOLE, &hole) < 0 && !slot_swap.disabled) {
++        slot_swap.disabled = 1;
++        lkd_log("mm: slots: swap disabled: hole punch failed (%d)", errno);
++    }
++}
++
++static void swap_drop_range(uint64_t host, uint64_t len, int remove_mapping)
++{
++    if (slot_swap.fd < 0) return;
++    uint64_t offset = swap_offset(host);
++    pthread_mutex_lock(&slot_swap.lock);
++    uint64_t before = slot_swap.used;
++    for (uint64_t p = 0, n; p < len; p += n) {
++        unsigned marked = swap_marked(offset + p);
++        n = swap_run(offset + p, len - p, marked);
++        if (!marked) continue;
++        if (remove_mapping && empty_range(host + p, n) != 0) abort();
++        swap_punch(offset + p, n);
++        swap_mark(offset + p, n, 0);
++    }
++    /* APFS may reserve blocks just beyond the pages written, including slot gaps.
++     * Reclaim those extents too when no domain uses the backing. */
++    if (before && !slot_swap.used) swap_punch(0, gs_pool_slots(slot_pool) << gs_pool_shift(slot_pool));
++    pthread_mutex_unlock(&slot_swap.lock);
++}
++
++static void swap_drop(uint64_t host, uint64_t len) { swap_drop_range(host, len, 0); }
++
++/* Map a prefix of a fresh range. A full budget or an mmap failure falls back to anonymous. */
++static uint64_t swap_map(uint64_t host, uint64_t len, int prot)
++{
++    if (slot_swap.fd < 0) return 0;
++    uint64_t offset = swap_offset(host);
++    pthread_mutex_lock(&slot_swap.lock);
++    uint64_t avail = slot_swap.limit - slot_swap.used;
++    uint64_t n = len < avail ? len : avail;
++    if (slot_swap.disabled || !n ||
++        mmap((void *)(uintptr_t)host, n, prot, MAP_SHARED | MAP_FIXED, slot_swap.fd, (off_t)offset) == MAP_FAILED) {
++        n = 0;
++    } else {
++        swap_mark(offset, n, 1);
++    }
++    pthread_mutex_unlock(&slot_swap.lock);
++    return n;
++}
++
++static int swap_copy(uint64_t dst, uint64_t src, uint64_t len, int prot, int file)
++{
++    /* A read-only alias also handles inaccessible or watched source pages without opening
++     * them to guest threads. Acquire it before replacing the destination mapping. */
++    void *input = mmap(NULL, len, PROT_READ, MAP_SHARED, slot_swap.fd, (off_t)swap_offset(src));
++    if (input == MAP_FAILED) return (int)LKD_HOST_ERR();
++    uint64_t backed = file ? swap_map(dst, len, PROT_READ | PROT_WRITE) : 0;
++    void *tail = (void *)(uintptr_t)(dst + backed);
++    if (backed < len &&
++        mmap(tail, len - backed, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) {
++        int err = (int)LKD_HOST_ERR();
++        munmap(input, len);
++        return err;
++    }
++    memcpy((void *)(uintptr_t)dst, input, len);
++    munmap(input, len);
++    if (dst == src) swap_drop(dst, len);
++    return mprotect((void *)(uintptr_t)dst, len, prot) < 0 ? (int)LKD_HOST_ERR() : 0;
++}
++
++int mm_swap_enabled(void) { return slot_swap.fd >= 0; }
++
++int mm_swap_candidate(const mm_vma *v)
++{
++    return mm_swap_enabled() && !v->bk && !(v->vflags & (VF_SHARED | VF_HOSTSHARED | VF_STACK_HINT)) &&
++           !(v->prot & LX_PROT_EXEC) && v->lkind != LBL_STACK && v->lkind != LBL_SPECIAL &&
++           v->end - v->start >= slot_swap.minimum;
++}
++
++int mm_swap_page(uint64_t guest)
++{
++    if (slot_swap.fd < 0 || !mm_win.slots) return 0;
++    uint64_t host = (uint64_t)(uintptr_t)mm_h(guest);
++    if (!host) return 0;
++    pthread_mutex_lock(&slot_swap.lock);
++    int marked = swap_marked(swap_offset(host));
++    pthread_mutex_unlock(&slot_swap.lock);
++    return marked;
++}
++
++int mm_swap_stat(uint64_t *disk)
++{
++    if (slot_swap.fd < 0) return -1;
++    struct stat st;
++    if (fstat(slot_swap.fd, &st)) return -1;
++    *disk = (uint64_t)st.st_blocks * 512;
++    return 0;
++}
++
+ static struct mm_window first_window;
+ static _Thread_local struct mm_window *selected_window;
+ struct mm_window *mm_mono_window(void) { return selected_window ? selected_window : &first_window; }
+@@ -24,6 +221,15 @@ void mm_mono_select(struct mm_window *w)
+ {
+     if (!w) w = &first_window;
+     selected_window = w;
++    if (w->slots) {
++        /* ADR-0009: no linear base; lkd_g2h reads the slot table. */
++        lkd_guest_base = 0;
++        lkd_guest_size = 0;
++        lkd_guest_slot_table = gs_space_table(w->slots);
++        lkd_guest_slot_shift = gs_pool_shift(slot_pool);
++        return;
++    }
++    lkd_guest_slot_table = NULL;
+     lkd_guest_base = w->identity ? 0 : w->host_lo;
+     lkd_guest_size = w->identity ? 0 : w->size;
+ }
+@@ -65,9 +271,228 @@ static int try_fixed(uint64_t base, uint64_t size)
+     return 0;
+ }
+ 
++#ifdef LKD_MONO_PROCESS
++/* Slot-mode address space: a table in the shared reserve instead of a linear window. Guest addresses are
++ * [0, 2^47 - one host page), like Linux x86-64 user space; nothing has a host address yet. */
++static int slot_window_reserve(const lkd_config *c)
++{
++    pthread_mutex_lock(&slot_pool_lock);
++    int e = 0;
++    if (!slot_pool) {
++        e = gs_pool_create_ex(c->guest_slot_pool_bytes, c->guest_slot_shift ? c->guest_slot_shift : GS_SHIFT_DEFAULT, &slot_pool);
++        if (!e) slot_swap_init();
++    }
++    pthread_mutex_unlock(&slot_pool_lock);
++    if (e) {
++        lkd_log("mm: cannot reserve the slot pool of %llu bytes (shift %u): %d", (unsigned long long)c->guest_slot_pool_bytes,
++                c->guest_slot_shift, e);
++        return -LX_ENOMEM;
++    }
++    gs_space *sp;
++    if (gs_space_create(slot_pool, &sp)) {
++        lkd_log("mm: slots: cannot create an address space (table of %llu bytes)", (unsigned long long)gs_space_bytes(slot_pool));
++        return -LX_ENOMEM;
++    }
++    mm_win.slots = sp;
++    mm_win.host_lo = 0;
++    mm_win.size = 1ull << GS_GUEST_BITS;
++    mm_win.identity = 0;
++    mm_win.g_lo = 0;
++    mm_win.g_hi = (1ull << GS_GUEST_BITS) - mm_hps;
++    mm_win.min_addr = 0x10000; /* vm.mmap_min_addr = 65536 (Debian default) */
++    mm_win.reserved = 1;
++    mm_mono_select(&mm_win);
++    return mm_watch_init();
++}
++
++void mm_mono_slots_free(struct mm_window *w)
++{
++    if (w->slots) {
++        if (slot_swap.fd >= 0) {
++            const int64_t *rev = gs_space_rev(w->slots);
++            uint64_t size = 1ull << gs_pool_shift(slot_pool);
++            for (uint64_t i = 0; i < gs_pool_slots(slot_pool); ++i)
++                if (rev[i]) swap_drop_range(gs_pool_base(slot_pool) + i * size, size, 1);
++        }
++        gs_space_destroy(w->slots);
++    }
++    w->slots = NULL;
++}
++
++uint64_t lkd_mono_slot_h2g(uint64_t hva)
++{
++    struct mm_window *w = mm_mono_window();
++    gs_space *sp;
++    uint64_t g;
++    if (!w->slots || gs_h2g(slot_pool, hva, &sp, &g) || sp != w->slots) return ~0ull;
++    return g;
++}
++
++int lkd_mono_slot_config(uint64_t *table, uint64_t *pool_base, unsigned *shift, unsigned *rev_bits)
++{
++    struct mm_window *w = mm_mono_window();
++    if (!w->slots) return -1;
++    *table = (uint64_t)(uintptr_t)gs_space_table(w->slots);
++    *pool_base = gs_pool_base(slot_pool);
++    *shift = gs_pool_shift(slot_pool);
++    *rev_bits = gs_pool_rev_bits(slot_pool);
++    return 0;
++}
++
++int mm_slot_mode(void) { return mm_win.slots != NULL; }
++
++void mm_slot_log_usage(const char *why)
++{
++    if (!slot_pool) return;
++    lkd_log("mm: slots: %s: %llu active of %llu (slot %u MiB)", why, (unsigned long long)gs_pool_active(slot_pool),
++            (unsigned long long)gs_pool_slots(slot_pool), 1u << (gs_pool_shift(slot_pool) - 20));
++}
++
++uint64_t mm_run(uint64_t g, uint64_t len)
++{
++    if (!mm_win.slots || !len) return len;
++    if (g >> GS_GUEST_BITS) return len; /* no host anywhere above: one run without host */
++    if (lkd_g2h(g)) return gs_contig(mm_win.slots, g, len);
++    /* Run without host: up to the next slot that has one. Found from the reserve's slots (a few hundred),
++     * never by reading the table: a scan of 2^21 entries took milliseconds and committed table pages,
++     * and every teardown walks the whole 2^47 space. */
++    uint64_t end = gs_next_hosted(mm_win.slots, g);
++    return end - g < len ? end - g : len;
++}
++
++int mm_host_ensure(uint64_t g, uint64_t len)
++{
++    if (!mm_win.slots || !len) return 0;
++    int e = gs_map(mm_win.slots, g, len);
++    if (e) {
++        lkd_log("mm: slots: no host for guest 0x%llx+0x%llx (%d)", (unsigned long long)g, (unsigned long long)len, e);
++        mm_slot_log_usage("refused");
++    }
++    return e ? -LX_ENOMEM : 0;
++}
++
++uint64_t mm_watch_index(uint64_t g)
++{
++    if (!mm_win.slots) return (g - mm_win.g_lo) / mm_hps;
++    uint64_t h = (uint64_t)(uintptr_t)lkd_g2h(g);
++    return h ? (h - gs_pool_base(slot_pool)) / mm_hps : UINT64_MAX;
++}
++
++uint64_t mm_watch_pages(void)
++{
++    if (!mm_win.slots) return mm_win.size / mm_hps;
++    return ((gs_pool_slots(slot_pool) + 1) << gs_pool_shift(slot_pool)) / mm_hps;
++}
++#else
++int mm_slot_mode(void) { return 0; }
++int mm_swap_enabled(void) { return 0; }
++int mm_swap_candidate(const mm_vma *v) { (void)v; return 0; }
++#endif
++
++static int host_remap(uint64_t dst, uint64_t src, uint64_t len, int copy, int inherit)
++{
++    mach_vm_address_t target = dst;
++    vm_prot_t cur, max;
++    return mach_vm_remap(mach_task_self(), &target, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                         mach_task_self(), src, copy, &cur, &max, (vm_inherit_t)inherit) == KERN_SUCCESS
++           ? 0 : -LX_ENOMEM;
++}
++
++int mm_host_clone(uint64_t dst, uint64_t src, uint64_t len, int copy, int inherit)
++{
++#ifdef LKD_MONO_PROCESS
++    if (slot_swap.fd >= 0 && mm_win.slots) {
++        for (uint64_t p = 0, n; p < len; p += n) {
++            uint64_t offset = swap_offset(src + p);
++            pthread_mutex_lock(&slot_swap.lock);
++            unsigned marked = swap_marked(offset);
++            n = swap_run(offset, len - p, marked);
++            pthread_mutex_unlock(&slot_swap.lock);
++            if (marked) {
++                mach_vm_address_t start = src + p;
++                mach_vm_size_t size = 0;
++                vm_region_basic_info_data_64_t info;
++                mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++                mach_port_t object = MACH_PORT_NULL;
++                kern_return_t k = mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64,
++                                                  (vm_region_info_t)&info, &count, &object);
++                if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
++                if (k != KERN_SUCCESS || start > src + p) return -LX_ENOMEM;
++                uint64_t region = start + size - (src + p);
++                if (region < n) n = region;
++                swap_drop(dst + p, n);
++                int e = swap_copy(dst + p, src + p, n, info.protection, 1);
++                if (e) return e;
++            } else {
++                int e = host_remap(dst + p, src + p, n, copy, inherit);
++                if (e) return e;
++                swap_drop(dst + p, n);
++            }
++        }
++        return 0;
++    }
++#endif
++    return host_remap(dst, src, len, copy, inherit);
++}
++
++void mm_host_file_replaced(uint64_t host, uint64_t len)
++{
++#ifdef LKD_MONO_PROCESS
++    if (mm_win.slots) swap_drop(host, len);
++#else
++    (void)host;
++    (void)len;
++#endif
++}
++
++/* Remap host [src_g, src_g+len) onto [dst_g, dst_g+len) (mach_vm_remap, copy = copy-on-write). Slot mode:
++ * the destination gets hosts first, then each piece common to a source run and a destination run goes in
++ * one call; source runs without host leave the destination empty. */
++int mm_host_remap(uint64_t dst_g, uint64_t src_g, uint64_t len, int copy, int inherit)
++{
++    int e = mm_host_ensure(dst_g, len);
++    if (e) return e;
++    for (uint64_t o = 0, n; o < len; o += n) {
++        n = mm_run(src_g + o, len - o);
++        uint64_t m = mm_run(dst_g + o, n);
++        if (m < n) n = m;
++        void *src = mm_h(src_g + o);
++        if (!src) continue;
++        uint64_t target = (uint64_t)(uintptr_t)mm_h(dst_g + o);
++        int r = mm_host_clone(target, (uint64_t)(uintptr_t)src, n, copy, inherit);
++        if (r) return r;
++    }
++    return 0;
++}
++
++/* mmap of a host file over [g, g+len) at file offset off, run by run (hosts given first in slot mode). */
++int mm_host_map_file(uint64_t g, uint64_t len, int hprot, int flags, int fd, uint64_t off)
++{
++    int e = mm_host_ensure(g, len);
++    if (e) return e;
++    MM_HOST_RUNS(a, n, h, g, len) {
++        if (mmap((void *)(uintptr_t)h, n, hprot, flags | MAP_FIXED, fd, (off_t)(off + (a - g))) == MAP_FAILED)
++            return (int)LKD_HOST_ERR();
++        mm_host_file_replaced(h, n);
++    }
++    return 0;
++}
++#ifndef LKD_MONO_PROCESS
++uint64_t mm_run(uint64_t g, uint64_t len) { (void)g; return len; }
++int mm_host_ensure(uint64_t g, uint64_t len) { (void)g; (void)len; return 0; }
++uint64_t mm_watch_index(uint64_t g) { return (g - mm_win.g_lo) / mm_hps; }
++uint64_t mm_watch_pages(void) { return mm_win.size / mm_hps; }
++#endif
++
+ int mm_window_reserve(uint64_t want, uint64_t size, int identity)
+ {
+     if (mm_win.reserved) return 0;
++#ifdef LKD_MONO_PROCESS
++    {
++        const lkd_config *c = lkd_config_get();
++        if (!identity && c->guest_slot_pool_bytes) return slot_window_reserve(c);
++    }
++#endif
+ #ifndef LKD_MONO_PROCESS
+     mm_hps = (uint64_t)getpagesize();
+ #endif
+@@ -128,6 +553,22 @@ void *mm_h(uint64_t g) { return lkd_g2h(g); }
+ int mm_host_reset(uint64_t g, uint64_t len)
+ {
+     if (!len) return 0;
++    if (mm_slot_mode()) {
++        /* Runs with a host become empty again; runs without one have nothing to reset. The slots keep their
++         * host (released with the address space). */
++        for (uint64_t a = g, n; a < g + len; a += n) {
++            n = mm_run(a, g + len - a);
++            void *h = mm_h(a);
++            if (h) {
++                int e = empty_range((uint64_t)(uintptr_t)h, n);
++                if (e) return e;
++#ifdef LKD_MONO_PROCESS
++                swap_drop((uint64_t)(uintptr_t)h, n);
++#endif
++            }
++        }
++        return 0;
++    }
+     if (mm_win.identity) {
+         /* Test mode (identity window inside an ordinary host mapping): keep the plain mapping. */
+         void *p = mmap(mm_h(g), len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+@@ -139,12 +580,53 @@ int mm_host_reset(uint64_t g, uint64_t len)
+ /* Give access to [g, g+len). Parts that are still "empty" (maximum protection none, see empty_range) become fresh
+  * anonymous zero memory first; parts that hold data are only mprotect'ed. Walked region by region so that a range mixing
+  * both never loses data. */
+-int mm_host_protect(uint64_t g, uint64_t len, int hprot)
++static int host_protect(uint64_t host, uint64_t len, int hprot, enum mm_swap_mode swap);
++
++int mm_host_protect_mode(uint64_t g, uint64_t len, int hprot, enum mm_swap_mode swap)
+ {
+     if (!len) return 0;
+-    if (mprotect(mm_h(g), len, hprot) == 0) return 0;
++    if (!mm_slot_mode()) return host_protect((uint64_t)(uintptr_t)mm_h(g), len, hprot, MM_SWAP_KEEP);
++    /* Slot mode: any access needs a host (ADR-0009: PROT_NONE ranges take no slot). */
++    if (hprot != PROT_NONE) {
++        int e = mm_host_ensure(g, len);
++        if (e) return e;
++    }
++    for (uint64_t a = g, n; a < g + len; a += n) {
++        n = mm_run(a, g + len - a);
++        void *h = mm_h(a);
++        if (!h) continue; /* PROT_NONE on a range without host: nothing to do */
++        int e = host_protect((uint64_t)(uintptr_t)h, n, hprot, swap);
++        if (e) return e;
++    }
++    return 0;
++}
++
++int mm_host_protect(uint64_t g, uint64_t len, int hprot)
++{
++    return mm_host_protect_mode(g, len, hprot, MM_SWAP_KEEP);
++}
++
++static int host_protect(uint64_t host, uint64_t len, int hprot, enum mm_swap_mode swap)
++{
++#ifndef LKD_MONO_PROCESS
++    (void)swap;
++#else
++    if (swap == MM_SWAP_ANON && slot_swap.fd >= 0) {
++        for (uint64_t p = 0, n; p < len; p += n) {
++            uint64_t offset = swap_offset(host + p);
++            pthread_mutex_lock(&slot_swap.lock);
++            unsigned marked = swap_marked(offset);
++            n = swap_run(offset, len - p, marked);
++            pthread_mutex_unlock(&slot_swap.lock);
++            if (!marked) continue;
++            int e = swap_copy(host + p, host + p, n, hprot, 0);
++            if (e) return e;
++        }
++    }
++#endif
++    if (mprotect((void *)(uintptr_t)host, len, hprot) == 0) return 0;
+     if (errno != EACCES && errno != ENOTSUP) return (int)LKD_HOST_ERR();
+-    uint64_t a = (uint64_t)(uintptr_t)mm_h(g), end = a + len;
++    uint64_t a = host, end = a + len;
+     while (a < end) {
+         mach_vm_address_t ra = a;
+         mach_vm_size_t rs = 0;
+@@ -156,6 +638,10 @@ int mm_host_protect(uint64_t g, uint64_t len, int hprot)
+         if (ra > a) return -LX_ENOMEM; /* a hole inside the window: never expected */
+         uint64_t re = ra + rs < end ? ra + rs : end;
+         if (info.max_protection == VM_PROT_NONE) {
++#ifdef LKD_MONO_PROCESS
++            if (swap == MM_SWAP_ALLOW && hprot != PROT_NONE) a += swap_map(a, re - a, hprot);
++            if (a == re) continue;
++#endif
+             void *p = mmap((void *)(uintptr_t)a, re - a, hprot, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+             if (p == MAP_FAILED) return (int)LKD_HOST_ERR();
+         } else if (mprotect((void *)(uintptr_t)a, re - a, hprot) < 0) {
+diff --git a/lkd/src/net/sockmsg.c b/lkd/src/net/sockmsg.c
+index 6a6ad86..bde3ea4 100644
+--- a/lkd/src/net/sockmsg.c
++++ b/lkd/src/net/sockmsg.c
+@@ -42,7 +42,29 @@ static void sigpipe(lkd_task *t)
+     lkd_sig_send_task(t, LX_SIGPIPE, NULL, 1);
+ }
+ 
+-/* Build host iovecs for guest iovecs after validating every range. */
++/* Host iovecs of the guest range [gva, gva+len) into out[0..cap): one per host-contiguous piece (ADR-0009
++ * slot mode; a single one in a linear window). Returns the count; *len_out is the length covered, short
++ * only when cap pieces were not enough (the host call then transfers less, like a short write). */
++static int split_iov(uint64_t gva, uint64_t len, struct iovec *out, int cap, uint64_t *len_out)
++{
++    int k = 0;
++    uint64_t done = 0;
++    if (!len) { out[k].iov_base = NULL; out[k++].iov_len = 0; }
++    while (done < len && k < cap) {
++        size_t c = lkd_host_chunk(gva + done, (size_t)(len - done));
++        if (!c) break;
++        out[k].iov_base = lkd_g2h(gva + done);
++        out[k++].iov_len = c;
++        done += c;
++    }
++    *len_out = done;
++    return k;
++}
++
++#define HOST_IOV_MAX 1024 /* IOV_MAX of the host */
++#define BUF_IOV_MAX 64   /* pieces of one send/recv buffer */
++
++/* Build host iovecs for guest iovecs after validating every range. Returns the number of host iovecs. */
+ static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write, struct iovec **out, uint64_t *total)
+ {
+     if (n > LX_UIO_MAXIOV) return -LX_EMSGSIZE;
+@@ -50,21 +72,23 @@ static int64_t build_iov(uint64_t iov_gva, uint64_t n, int for_write, struct iov
+     *out = NULL;
+     if (!n) return 0;
+     struct lx_iovec *liov = malloc(n * sizeof *liov);
+-    struct iovec *hiov = malloc(n * sizeof *hiov);
++    struct iovec *hiov = malloc(HOST_IOV_MAX * sizeof *hiov);
+     if (!liov || !hiov) { free(liov); free(hiov); return -LX_ENOMEM; }
+     if (lkd_user_read(iov_gva, liov, n * sizeof *liov) < 0) { free(liov); free(hiov); return -LX_EFAULT; }
++    int k = 0;
+     for (uint64_t i = 0; i < n; i++) {
+         if ((int64_t)liov[i].iov_len < 0) { free(liov); free(hiov); return -LX_EINVAL; }
+         if (liov[i].iov_len && lkd_mm_check_range(liov[i].iov_base, liov[i].iov_len, for_write) < 0) {
+             free(liov); free(hiov); return -LX_EFAULT;
+         }
+-        hiov[i].iov_base = liov[i].iov_len ? lkd_g2h(liov[i].iov_base) : NULL;
+-        hiov[i].iov_len = liov[i].iov_len;
+-        *total += liov[i].iov_len;
++        if (k == HOST_IOV_MAX) continue; /* validated, but past what one host call takes: a short transfer */
++        uint64_t got;
++        k += split_iov(liov[i].iov_base, liov[i].iov_len, hiov + k, HOST_IOV_MAX - k, &got);
++        *total += got;
+     }
+     free(liov);
+     *out = hiov;
+-    return 0;
++    return k;
+ }
+ 
+ /* Advance an iovec array by n bytes (partial stream sends and MSG_WAITALL). */
+@@ -174,8 +198,9 @@ int64_t net_sock_send(lkd_task *t, lkd_fdobj *o, uint64_t buf, uint64_t len, int
+ {
+     if (len > 0x7ffff000ull) len = 0x7ffff000ull;   /* MAX_RW_COUNT */
+     if (len && lkd_mm_check_range(buf, len, 0) < 0) return -LX_EFAULT;
+-    struct iovec iov = { len ? lkd_g2h(buf) : NULL, len };
+-    return send_core(t, o, &iov, 1, len, lx_flags, to, NULL, 0);
++    struct iovec iov[BUF_IOV_MAX];
++    int n = split_iov(buf, len, iov, BUF_IOV_MAX, &len);
++    return send_core(t, o, iov, n, len, lx_flags, to, NULL, 0);
+ }
+ 
+ /* ---- receive ----------------------------------------------------------------------------------- */
+@@ -260,9 +285,10 @@ int64_t net_sock_recv(lkd_task *t, lkd_fdobj *o, uint64_t buf, uint64_t len, int
+         return 0;
+     }
+     if (len && lkd_mm_check_range(buf, len, 1) < 0) return -LX_EFAULT;
+-    struct iovec iov = { len ? lkd_g2h(buf) : NULL, len };
++    struct iovec iov[BUF_IOV_MAX];
++    int n = split_iov(buf, len, iov, BUF_IOV_MAX, &len);
+     struct rcvout out = { .ctl = NULL };
+-    int64_t r = recv_core(t, o, &iov, 1, len, lx_flags, &out);
++    int64_t r = recv_core(t, o, iov, n, len, lx_flags, &out);
+     if (r >= 0 && addr_gva) {
+         int e = net_put_addr(addr_gva, addrlen_gva, out.name, out.namelen);
+         if (e < 0) return e;
+@@ -405,6 +431,7 @@ static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags)
+     uint64_t total = 0;
+     int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 0, &iov, &total);
+     if (r < 0) { lkd_fdobj_put(o); return r; }
++    int niov = (int)r;
+     struct net_haddr ha;
+     struct net_haddr *to = NULL;
+     memset(&ha, 0, sizeof ha);
+@@ -421,7 +448,7 @@ static int64_t do_sendmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags)
+     int nh = 0;
+     r = build_send_ctl(t, o, sk, mh.msg_control, mh.msg_controllen, &hctl, &hlen, hfds, &nh);
+     if (r < 0) goto out;
+-    r = send_core(t, o, iov, (int)mh.msg_iovlen, total, flags, to, hctl, hlen);
++    r = send_core(t, o, iov, niov, total, flags, to, hctl, hlen);
+     for (int i = 0; i < nh; i++) close(hfds[i]);   /* the host duplicated what was in flight */
+     free(hctl);
+ out:
+@@ -559,13 +586,14 @@ static int64_t do_recvmsg(lkd_task *t, int fd, uint64_t msg_gva, int flags, int
+     uint64_t total = 0;
+     int64_t r = build_iov(mh.msg_iov, mh.msg_iovlen, 1, &iov, &total);
+     if (r < 0) { lkd_fdobj_put(o); return r; }
++    int niov = (int)r;
+     if (mh.msg_namelen < 0) { free(iov); lkd_fdobj_put(o); return -LX_EINVAL; }
+     struct rcvout out;
+     memset(&out, 0, sizeof out);
+     out.ctl = calloc(1, HOST_CTL_BYTES);
+     out.ctllen = HOST_CTL_BYTES;
+     if (!out.ctl) { free(iov); lkd_fdobj_put(o); return -LX_ENOMEM; }
+-    r = recv_core(t, o, iov, (int)mh.msg_iovlen, total, flags | nonblock_extra, &out);
++    r = recv_core(t, o, iov, niov, total, flags | nonblock_extra, &out);
+     if (r >= 0) {
+         int ctrunc = 0;
+         int64_t used = 0;
+diff --git a/lkd/src/task/clone.c b/lkd/src/task/clone.c
+index 6fca591..d7d911d 100644
+--- a/lkd/src/task/clone.c
++++ b/lkd/src/task/clone.c
+@@ -219,6 +219,15 @@ static int64_t clone_in_process(lkd_task *t, const struct kclone *k)
+         fam_unlock();
+     }
+     if (f & LX_CLONE_PARENT_SETTID) lkd_user_write(k->ptid, &id, sizeof id);
++#ifdef LKD_MONO_PROCESS
++    if (!thread && !(f & LX_CLONE_VM) && (f & LX_CLONE_CHILD_SETTID)) {
++        /* Private fork: only the child's copy holds its tid (schedule_tail), written in the child's domain.
++         * At this point the child's VMAs are those of the parent, which the range check reads. */
++        lkd_mono_activate_task(c);
++        lkd_user_write(k->ctid, &id, sizeof id);
++        lkd_mono_activate_task(t);
++    } else
++#endif
+     if (f & LX_CLONE_CHILD_SETTID) lkd_user_write(k->ctid, &id, sizeof id); /* same memory (CLONE_VM) */
+ #ifdef LKD_MONO_PROCESS
+     if (!thread && (f & LX_CLONE_VM)) lkd_mm_mark_shared_process(c->mm);
+@@ -326,9 +335,17 @@ static int64_t do_clone(lkd_task *t, struct kclone *k)
+         const uint64_t supported = LX_CLONE_VM | LX_CLONE_VFORK | LX_CLONE_SETTLS |
+             LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID |
+             LX_CLONE_UNTRACED;
++        /* glibc fork(): CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD (obelisk-ios, private patch:
++         * wineserver forks this way). */
++        const uint64_t fork_flags = LX_CLONE_PARENT_SETTID | LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID |
++            LX_CLONE_SETTLS;
+         if (k->flags & LX_CLONE_VM) {
+             if (k->flags & ~supported) return -LX_ENOSYS;
+-        } else if (k->flags || k->stack) return -LX_ENOSYS;
++        } else if ((k->flags & ~fork_flags) || k->stack) {
++            lkd_log_once("clone: private clone flags 0x%llx not supported in mono mode: -ENOSYS",
++                         (unsigned long long)k->flags);
++            return -LX_ENOSYS;
++        }
+     }
+     return clone_in_process(t, k);
+ #else
+diff --git a/lkd/tests/test_mm_slots.c b/lkd/tests/test_mm_slots.c
+new file mode 100644
+index 0000000..f5086e4
+--- /dev/null
++++ b/lkd/tests/test_mm_slots.c
+@@ -0,0 +1,428 @@
++/* test_mm_slots.c: ADR-0009 slot mode (obelisk-ios, private patch). The guest space is 2^47 bytes translated
++ * by a slot table into a small shared host reserve; only slots holding accessible pages get a host. Slots of
++ * 2 MiB here (the smallest size) so that ranges cross slot boundaries often; the reserve is 1 GiB.
++ * Without LKD_MONO_PROCESS the mode does not exist: one check, nothing else. */
++#include <sys/mman.h>
++#include <string.h>
++#include <time.h>
++
++#include "ltest.h"
++#include "fake_engine.h"
++#include "../src/mm/mm_priv.h"
++
++#ifdef LKD_MONO_PROCESS
++
++#define SLOT (2ull << 20)
++static lkd_task *T;
++static int64_t sc(unsigned nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
++{
++    lkd_sysreq rq = { nr, { a, b, c, d, e, f } };
++    return lkd_dispatch(T, &rq);
++}
++#define RW (LX_PROT_READ | LX_PROT_WRITE)
++#define PA (LX_MAP_PRIVATE | LX_MAP_ANONYMOUS)
++#define FIX (PA | LX_MAP_FIXED)
++
++static void pattern(uint8_t *b, size_t n, unsigned seed)
++{
++    for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(i * 131u + seed);
++}
++
++LT_TEST(slot_window)
++{
++    LT_CHECK(lkd_guest_slot_table != NULL);
++    LT_EQ(lkd_guest_base, 0);
++    LT_EQ(lkd_guest_size, 0);
++    LT_EQ(mm_slot_mode(), 1);
++    LT_EQ(lkd_mm_window_guest_lo(), 0);
++    LT_EQ(lkd_mm_window_guest_hi(), (1ull << 47) - mm_hps);
++    uint64_t tab, base;
++    unsigned sh, rb;
++    LT_EQ(lkd_mono_slot_config(&tab, &base, &sh, &rb), 0);
++    LT_EQ(sh, 21);
++    LT_EQ(tab, (uint64_t)(uintptr_t)lkd_guest_slot_table);
++    T = fake_make_task();
++    T->mm = lkd_mm_create();
++    LT_CHECK(T->mm != NULL);
++    LT_EQ(sc(LKD_NR_mmap, 0x10000, 0x1000, RW, FIX, (uint64_t)-1, 0), 0x10000);
++    LT_CHECK(lkd_g2h(0x10000) != NULL);
++    LT_EQ(lkd_h2g(lkd_g2h(0x10123)), 0x10123);
++    uint8_t v = 0x5a, w = 0;
++    LT_EQ(lkd_user_write(0x10010, &v, 1), 0);
++    LT_EQ(lkd_user_read(0x10010, &w, 1), 0);
++    LT_EQ(w, 0x5a);
++    LT_EQ(((uint8_t *)lkd_g2h(0x10010))[0], 0x5a);
++    LT_ERRNO(lkd_user_read(0x200000000ull, &w, 1), LX_EFAULT); /* nothing there, no host */
++    LT_CHECK(lkd_g2h(0x200000000ull) == NULL);
++}
++
++/* A mapping across a slot boundary: copies go piece by piece, wherever the two hosts are. */
++LT_TEST(cross_slot_copies)
++{
++    uint64_t g = 5 * SLOT - 0x8000, n = 0x10000;
++    LT_EQ(sc(LKD_NR_mmap, g, n, RW, FIX, (uint64_t)-1, 0), (int64_t)g);
++    LT_CHECK(lkd_g2h(g) != NULL && lkd_g2h(5 * SLOT) != NULL);
++    LT_CHECK(mm_run(g, n) >= 0x8000);
++    static uint8_t in[0x10000], out[0x10000];
++    pattern(in, sizeof in, 7);
++    LT_EQ(lkd_user_write(g, in, n), 0);
++    LT_EQ(lkd_user_read(g, out, n), 0);
++    LT_MEMEQ(in, out, n);
++    /* each half is where the table says */
++    LT_EQ(((uint8_t *)lkd_g2h(5 * SLOT))[0], in[0x8000]);
++    LT_EQ(((uint8_t *)lkd_g2h(g))[0], in[0]);
++    LT_EQ(sc(LKD_NR_munmap, g, n, 0, 0, 0, 0), 0);
++    LT_ERRNO(lkd_user_read(g, out, 1), LX_EFAULT);
++}
++
++/* Wine reserves terabytes PROT_NONE: no host for them. Pages opened later get one. */
++LT_TEST(prot_none_takes_no_host)
++{
++    uint64_t r = 0x100000000ull, n = 1ull << 40;
++    LT_EQ(sc(LKD_NR_mmap, r, n, LX_PROT_NONE, FIX | LX_MAP_NORESERVE, (uint64_t)-1, 0), (int64_t)r);
++    LT_CHECK(lkd_g2h(r) == NULL);
++    LT_CHECK(lkd_g2h(r + n - 0x1000) == NULL);
++    LT_EQ(mm_run(r, n), n); /* one run without host */
++    uint64_t p = r + 0x123450000ull;
++    LT_EQ(sc(LKD_NR_mprotect, p, 0x4000, RW, 0, 0, 0), 0);
++    LT_CHECK(lkd_g2h(p) != NULL);
++    uint32_t x = 0xdeadbeef, y = 0;
++    LT_EQ(lkd_user_write(p + 0x3ffc, &x, 4), 0);
++    LT_EQ(lkd_user_read(p + 0x3ffc, &y, 4), 0);
++    LT_EQ(y, 0xdeadbeef);
++    LT_EQ(sc(LKD_NR_munmap, r, n, 0, 0, 0, 0), 0);
++}
++
++/* EAC's bootstrapper: ten 4 KiB RWX allocations from 0x7001'0000'0000 to 0x700a'0000'0000, 4 GiB apart
++ * (voile-lkd lkd/docs/requests/wine-6.md). Impossible in a 2^46 window or a 64 GiB iOS space, ten slots here. */
++LT_TEST(eac_bootstrap_layout)
++{
++    for (unsigned i = 1; i <= 10; i++) {
++        uint64_t g = 0x700000000000ull + ((uint64_t)i << 32);
++        LT_EQ(sc(LKD_NR_mmap, g, 0x1000, RW | LX_PROT_EXEC, FIX, (uint64_t)-1, 0), (int64_t)g);
++        uint64_t v = g ^ 0x1234;
++        LT_EQ(lkd_user_write(g + 8, &v, 8), 0);
++    }
++    for (unsigned i = 1; i <= 10; i++) {
++        uint64_t g = 0x700000000000ull + ((uint64_t)i << 32), v = 0;
++        LT_EQ(lkd_user_read(g + 8, &v, 8), 0);
++        LT_EQ(v, g ^ 0x1234);
++        LT_EQ(lkd_h2g((char *)lkd_g2h(g) + 8), g + 8);
++    }
++    /* the top of user space too (stacks, Linux mmap_base) */
++    uint64_t top = (1ull << 47) - 0x10000;
++    LT_EQ(sc(LKD_NR_mmap, top, 0x4000, RW, FIX, (uint64_t)-1, 0), (int64_t)top);
++    LT_EQ(lkd_user_write(top, "x", 1), 0);
++    int64_t a = sc(LKD_NR_mmap, 0, 0x4000, RW, PA, (uint64_t)-1, 0);
++    LT_CHECK(a > (int64_t)(1ull << 46));
++    LT_EQ(lkd_user_write((uint64_t)a, "y", 1), 0);
++}
++
++/* mremap moves contents between two slot-crossing places. */
++LT_TEST(mremap_across_slots)
++{
++    uint64_t src = 40 * SLOT - 0x4000, dst = 81 * SLOT - 0xc000, n = 0x20000;
++    LT_EQ(sc(LKD_NR_mmap, src, n, RW, FIX, (uint64_t)-1, 0), (int64_t)src);
++    static uint8_t in[0x20000], out[0x20000];
++    pattern(in, sizeof in, 3);
++    LT_EQ(lkd_user_write(src, in, n), 0);
++    LT_EQ(sc(LKD_NR_mremap, src, n, n, LX_MREMAP_MAYMOVE | LX_MREMAP_FIXED, dst, 0), (int64_t)dst);
++    LT_EQ(lkd_user_read(dst, out, n), 0);
++    LT_MEMEQ(in, out, n);
++    LT_ERRNO(lkd_user_read(src, out, 1), LX_EFAULT);
++    /* grow in place across the next boundary: the new part reads zeros */
++    LT_EQ(sc(LKD_NR_mremap, dst, n, n + SLOT, 0, 0, 0), (int64_t)dst);
++    uint8_t z = 1;
++    LT_EQ(lkd_user_read(dst + n + SLOT - 1, &z, 1), 0);
++    LT_EQ(z, 0);
++    LT_EQ(sc(LKD_NR_munmap, dst, n + SLOT, 0, 0, 0, 0), 0);
++}
++
++/* mincore and mlock walk the runs; a range without host reads as not resident. */
++LT_TEST(mincore_and_mlock)
++{
++    uint64_t g = 120 * SLOT - 0x8000, n = 0x10000;
++    LT_EQ(sc(LKD_NR_mmap, g, n, RW, FIX, (uint64_t)-1, 0), (int64_t)g);
++    LT_EQ(lkd_user_write(g, "a", 1), 0);
++    LT_EQ(lkd_user_write(g + 0xffff, "b", 1), 0);
++    uint64_t vg = 0x30000;
++    LT_EQ(sc(LKD_NR_mmap, vg, 0x1000, RW, FIX, (uint64_t)-1, 0), (int64_t)vg);
++    LT_EQ(sc(LKD_NR_mincore, g, n, vg, 0, 0, 0), 0);
++    uint8_t vec[16];
++    LT_EQ(lkd_user_read(vg, vec, 16), 0);
++    LT_EQ(vec[0], 1);
++    LT_EQ(vec[15], 1);
++    LT_EQ(sc(LKD_NR_mlock, g, n, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_munlock, g, n, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_munmap, g, n, 0, 0, 0, 0), 0);
++}
++
++static double now_s(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec + ts.tv_nsec / 1e9;
++}
++
++/* Mono fork: the child gets its own slots, contents copy-on-write. A Wine-like PROT_NONE reservation of 1.6 GiB
++ * below 2 GiB is not counted in the fork copy limit (it refused wineserver's first fork). */
++LT_TEST(fork_copies_slots)
++{
++    uint64_t r = 0x110000, rn = 0x68000000 - 0x110000;
++    LT_EQ(sc(LKD_NR_mmap, r, rn, LX_PROT_NONE, FIX | LX_MAP_NORESERVE, (uint64_t)-1, 0), (int64_t)r);
++    uint64_t g = 200 * SLOT - 0x4000, n = 0x8000;
++    LT_EQ(sc(LKD_NR_mmap, g, n, RW, FIX, (uint64_t)-1, 0), (int64_t)g);
++    static uint8_t in[0x8000], out[0x8000];
++    pattern(in, sizeof in, 11);
++    LT_EQ(lkd_user_write(g, in, n), 0);
++    struct mm_window *pw = mm_mono_window();
++    unsigned live = lkd_mono_live_windows();
++    lkd_mm *c = mm_mono_clone(T->mm);
++    LT_CHECK(c != NULL);
++    if (!c) return;
++    LT_EQ(lkd_mono_live_windows(), live + 1);
++    LT_CHECK(mm_mono_window() == pw);
++    mm_mono_select(c->window);
++    LT_CHECK(lkd_guest_slot_table != NULL && lkd_g2h(g) != NULL);
++    memset(out, 0, sizeof out);
++    LT_EQ(lkd_user_read(g, out, n), 0);
++    LT_MEMEQ(in, out, n);
++    /* the reservation stays without host in the child (its first slot also holds earlier mappings at 0x10000) */
++    LT_CHECK(lkd_g2h(r + 0x40000000) == NULL);
++    LT_EQ(lkd_user_write(g + 0x10, "child", 5), 0);
++    mm_mono_select(pw);
++    LT_EQ(lkd_user_read(g, out, n), 0);
++    LT_MEMEQ(in, out, n); /* private copy */
++    lkd_mm_put(c);
++    LT_EQ(lkd_mono_live_windows(), live);
++    /* Recycling: domains are released at once and quickly (the slot-mode teardown walks 2^47 bytes). */
++    double t0 = now_s();
++    for (int i = 0; i < 40; i++) {
++        lkd_mm *k = mm_mono_clone(T->mm);
++        LT_CHECK(k != NULL);
++        if (k) lkd_mm_put(k);
++    }
++    double dt = now_s() - t0;
++    LT_EQ(lkd_mono_live_windows(), live);
++    LT_MSG(dt < 2.0, "40 fork/release cycles took %.3f s", dt);
++    LT_EQ(sc(LKD_NR_munmap, r, rn, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_munmap, g, n, 0, 0, 0, 0), 0);
++}
++
++/* ptrace PEEK/POKE, /proc/<pid>/mem and process_vm_* reach another domain of the host process (wineserver
++ * reads its clients this way): the target's window is used for the copy, the caller's is restored. */
++LT_TEST(cross_domain_access)
++{
++    uint64_t g = 300 * SLOT - 0x2000, n = 0x4000;
++    LT_EQ(sc(LKD_NR_mmap, g, n, RW, FIX, (uint64_t)-1, 0), (int64_t)g);
++    static uint8_t in[0x4000], out[0x4000];
++    pattern(in, sizeof in, 23);
++    LT_EQ(lkd_user_write(g, in, n), 0);
++    LT_EQ(sc(LKD_NR_mprotect, g, 0x2000, LX_PROT_READ, 0, 0, 0), 0);
++    struct mm_window *pw = mm_mono_window();
++    lkd_mm *c = mm_mono_clone(T->mm);
++    LT_CHECK(c != NULL);
++    if (!c) return;
++    /* read the child across a slot boundary, from the parent's thread */
++    memset(out, 0, sizeof out);
++    LT_EQ(mm_domain_rw(c, g, out, n, 0, 1), (int64_t)n);
++    LT_MEMEQ(in, out, n);
++    LT_CHECK(mm_mono_window() == pw);
++    /* write into the child only */
++    LT_EQ(mm_domain_rw(c, g + 0x1ff8, "domain!", 8, 1, 1), 8);
++    LT_CHECK(mm_mono_window() == pw);
++    LT_EQ(lkd_user_read(g, out, n), 0);
++    LT_MEMEQ(in, out, n);
++    mm_mono_select(c->window);
++    char w[8] = { 0 };
++    LT_EQ(lkd_user_read(g + 0x1ff8, w, 8), 0);
++    mm_mono_select(pw);
++    LT_MEMEQ(w, "domain!", 8);
++    /* the first page is read-only in both (inherited): FOLL_FORCE writes it, as PTRACE_POKEDATA does;
++     * process_vm_writev (no force) does not */
++    LT_EQ(mm_domain_rw(c, g + 0x10, "ro", 2, 1, 1), 2);
++    LT_EQ(mm_domain_rw(c, g + 0x10, "ro", 2, 1, 0), -LX_EFAULT);
++    LT_CHECK(mm_mono_window() == pw);
++    /* an unmapped address of the child: EFAULT, nothing copied */
++    LT_EQ(mm_domain_rw(c, 0x7fff00000000ull, out, 8, 0, 1), -LX_EFAULT);
++    LT_EQ(mm_domain_rw(NULL, g, out, 8, 0, 1), -LX_ESRCH);
++    lkd_mm_put(c);
++    LT_EQ(sc(LKD_NR_munmap, g, n, 0, 0, 0, 0), 0);
++}
++
++/* Slot mode: no byte limit on the copy; a parent with more than 1 GiB accessible forks (Rocket League). */
++LT_TEST(fork_large_process)
++{
++    uint64_t g = 0x300000000ull, n = (1280ull << 20);
++    LT_EQ(sc(LKD_NR_mmap, g, n, RW, FIX | LX_MAP_NORESERVE, (uint64_t)-1, 0), (int64_t)g);
++    LT_EQ(lkd_user_write(g + n - 8, "tail-end", 8), 0);
++    lkd_mm *c = mm_mono_clone(T->mm);
++    LT_CHECK(c != NULL);
++    if (c) {
++        char w[8] = { 0 };
++        LT_EQ(mm_domain_rw(c, g + n - 8, w, 8, 0, 0), 8);
++        LT_MEMEQ(w, "tail-end", 8);
++        lkd_mm_put(c);
++    }
++    LT_EQ(sc(LKD_NR_munmap, g, n, 0, 0, 0, 0), 0);
++}
++
++#define SWAP_BIG (64ull << 20)
++
++static void swap_check_bytes(uint64_t g, uint8_t byte)
++{
++    uint8_t expected[65536], actual[65536];
++    memset(expected, byte, sizeof expected);
++    int match = 1;
++    for (uint64_t i = 0; i < SWAP_BIG; i += sizeof expected) {
++        if (lkd_user_read(g + i, actual, sizeof actual) || memcmp(expected, actual, sizeof actual)) {
++            match = 0;
++            break;
++        }
++    }
++    LT_CHECK(match);
++}
++
++static void swap_write_bytes(uint64_t g, uint8_t byte)
++{
++    uint8_t data[65536];
++    memset(data, byte, sizeof data);
++    int ok = 1;
++    for (uint64_t i = 0; i < SWAP_BIG; i += sizeof data) {
++        if (lkd_user_write(g + i, data, sizeof data)) { ok = 0; break; }
++    }
++    LT_CHECK(ok);
++}
++
++static void swap_sync(uint64_t g)
++{
++    MM_HOST_RUNS(a, n, h, g, SWAP_BIG) {
++        LT_EQ(msync((void *)(uintptr_t)h, n, MS_SYNC), 0);
++    }
++}
++
++LT_TEST(file_swap)
++{
++    const char *configured = getenv("LKD_SWAP_MB");
++    if (!configured || strcmp(configured, "128") != 0) {
++        if (!configured) LT_EQ(mm_swap_enabled(), 0);
++        return; /* deterministic cap and minimum for this case: 128 MiB, default minimum */
++    }
++    LT_EQ(mm_swap_enabled(), 1);
++    if (!mm_swap_enabled()) return;
++    const uint64_t g = 0x400000000ull, small = g + 2 * SWAP_BIG, moved = g + 4 * SWAP_BIG;
++    const uint64_t other = g + 6 * SWAP_BIG;
++    uint64_t before = 0, full = 0, after = 0;
++    LT_EQ(mm_swap_stat(&before), 0);
++    LT_EQ(sc(LKD_NR_mmap, small, 1ull << 20, RW, FIX, -1, 0), (int64_t)small);
++    LT_EQ(mm_swap_page(small), 0);
++    LT_EQ(sc(LKD_NR_mmap, g, SWAP_BIG, RW, FIX, -1, 0), (int64_t)g);
++    LT_EQ(mm_swap_page(g), 1);
++    LT_EQ(mm_swap_page(g + SWAP_BIG - 1), 1);
++    swap_write_bytes(g, 0x57);
++    swap_check_bytes(g, 0x57);
++    swap_sync(g);
++    LT_EQ(mm_swap_stat(&full), 0);
++    LT_CHECK(full > before);
++    LT_EQ(sc(LKD_NR_munmap, g, SWAP_BIG, 0, 0, 0, 0), 0);
++    LT_EQ(mm_swap_stat(&after), 0);
++    LT_EQ(after, before);
++    LT_EQ(sc(LKD_NR_mmap, g, SWAP_BIG, RW, FIX, -1, 0), (int64_t)g);
++    swap_check_bytes(g, 0);
++    swap_write_bytes(g, 0x68);
++    LT_EQ(sc(LKD_NR_madvise, g, SWAP_BIG, LX_MADV_DONTNEED, 0, 0, 0), 0);
++    swap_check_bytes(g, 0);
++    swap_write_bytes(g, 0x39);
++
++    struct mm_window *parent = mm_mono_window();
++    lkd_mm *child = mm_mono_clone(T->mm);
++    LT_CHECK(child != NULL);
++    if (child) {
++        uint8_t byte = 0;
++        LT_EQ(mm_domain_rw(child, g, &byte, 1, 0, 0), 1);
++        LT_EQ(byte, 0x39);
++        byte = 0x4c;
++        LT_EQ(mm_domain_rw(child, g, &byte, 1, 1, 0), 1);
++        LT_EQ(lkd_user_read(g, &byte, 1), 0);
++        LT_EQ(byte, 0x39);
++        LT_EQ(sc(LKD_NR_munmap, g, SWAP_BIG, 0, 0, 0, 0), 0);
++        mm_mono_select(child->window);
++        LT_EQ(mm_swap_page(g), 1);
++        mm_mono_select(parent);
++        LT_EQ(mm_domain_rw(child, g, &byte, 1, 0, 0), 1);
++        LT_EQ(byte, 0x4c);
++        LT_EQ(mm_domain_rw(child, g + SWAP_BIG - 1, &byte, 1, 0, 0), 1);
++        LT_EQ(byte, 0x39);
++        LT_EQ(sc(LKD_NR_mmap, g, SWAP_BIG, RW, FIX, -1, 0), (int64_t)g);
++        swap_check_bytes(g, 0);
++        byte = 0x16;
++        LT_EQ(lkd_user_write(g + SWAP_BIG - 1, &byte, 1), 0);
++        LT_EQ(mm_domain_rw(child, g + SWAP_BIG - 1, &byte, 1, 0, 0), 1);
++        LT_EQ(byte, 0x39);
++        lkd_mm_put(child);
++    }
++    swap_write_bytes(g, 0x71);
++    swap_sync(g);
++    LT_EQ(mm_swap_stat(&full), 0);
++    LT_EQ(sc(LKD_NR_mremap, g, SWAP_BIG, SWAP_BIG, LX_MREMAP_FIXED | LX_MREMAP_MAYMOVE, moved, 0),
++          (int64_t)moved);
++    LT_EQ(mm_swap_page(g), 0);
++    LT_EQ(mm_swap_page(moved), 1);
++    swap_check_bytes(moved, 0x71);
++    swap_sync(moved);
++    LT_EQ(mm_swap_stat(&after), 0);
++    LT_CHECK(after <= full);
++    LT_EQ(sc(LKD_NR_mmap, other, SWAP_BIG, RW, FIX, -1, 0), (int64_t)other);
++    LT_EQ(mm_swap_page(other), 1);
++    LT_EQ(sc(LKD_NR_mmap, g, SWAP_BIG, RW, FIX, -1, 0), (int64_t)g);
++    LT_EQ(mm_swap_page(g), 0);
++    swap_write_bytes(g, 0x61);
++    swap_check_bytes(g, 0x61);
++
++    LT_EQ(sc(LKD_NR_mprotect, moved, SWAP_BIG, LX_PROT_READ | LX_PROT_EXEC, 0, 0, 0), 0);
++    LT_EQ(mm_swap_page(moved), 0);
++    swap_check_bytes(moved, 0x71);
++    LT_EQ(sc(LKD_NR_munmap, g, SWAP_BIG, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_mmap, g, SWAP_BIG, RW, FIX | LX_MAP_STACK, -1, 0), (int64_t)g);
++    LT_EQ(mm_swap_page(g), 0);
++    LT_EQ(sc(LKD_NR_munmap, g, SWAP_BIG, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_munmap, other, SWAP_BIG, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_munmap, moved, SWAP_BIG, 0, 0, 0, 0), 0);
++    LT_EQ(sc(LKD_NR_munmap, small, 1ull << 20, 0, 0, 0, 0), 0);
++    LT_EQ(mm_swap_stat(&after), 0);
++    LT_EQ(after, before);
++}
++
++LT_TEST(release)
++{
++    lkd_mm_put(T->mm);
++    T->mm = NULL;
++    LT_CHECK(1);
++}
++
++int main(void)
++{
++    lkd_config c = { .size = sizeof c, .guest_window_bytes = 1ull << 46, .guest_window_base = 0x80000000000ull,
++                     .guest_slot_pool_bytes = 4ull << 30, .guest_slot_shift = 21 };
++    if (lkd_init_config(&c) || fake_engine_init()) { printf("FAIL init\n"); return 1; }
++    LT_RUN(slot_window);
++    LT_RUN(cross_slot_copies);
++    LT_RUN(prot_none_takes_no_host);
++    LT_RUN(eac_bootstrap_layout);
++    LT_RUN(mremap_across_slots);
++    LT_RUN(mincore_and_mlock);
++    LT_RUN(fork_copies_slots);
++    LT_RUN(cross_domain_access);
++    LT_RUN(fork_large_process);
++    LT_RUN(file_swap);
++    LT_RUN(release);
++    return lt_finish();
++}
++#else
++LT_TEST(no_slot_mode) { LT_EQ(mm_slot_mode(), 0); }
++int main(void)
++{
++    LT_RUN(no_slot_mode);
++    return lt_finish();
++}
++#endif

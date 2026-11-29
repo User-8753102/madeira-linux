@@ -1,0 +1,41 @@
+name: ObeliskHello
+options:
+  deploymentTarget:
+    iOS: "17.4"
+targets:
+  ObeliskHello:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: build/ObeliskHello.xcconfig
+      Release: build/ObeliskHello.xcconfig
+    sources:
+      - App
+      - ../FexHello/App/CodeArena.c
+      - ../FexHello/App/CodeArena.h
+      - ../JitProbe/Sources/jit_helpers.c
+      - ../JitProbe/Sources/jit_helpers.h
+      - path: build/guestfiles
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        GCC_ENABLE_CPP_EXCEPTIONS: NO
+        GCC_PREPROCESSOR_DEFINITIONS: NDEBUG=1
+        SUPPORTED_PLATFORMS: iphoneos
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.hello
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
+        CODE_SIGN_ENTITLEMENTS: ObeliskHello.entitlements
+        DEVELOPMENT_TEAM: <TEAM_ID>
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+        INFOPLIST_KEY_CFBundleDisplayName: ObeliskHello
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        CLANG_ENABLE_OBJC_ARC: YES
+        DEAD_CODE_STRIPPING: YES
+        ENABLE_DEBUG_DYLIB: NO

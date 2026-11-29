@@ -1,0 +1,46 @@
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -335,9 +335,32 @@
+ // leaked fexdarwin-run processes exhausted the kernel VM map entry zone and panicked the Mac).
+ // Number of VM regions of this process, counted up to Limit (each region is at least one kernel VM map entry; the
+ // kernel zone of map entries is global and its exhaustion panics the machine).
++// ObeliskHello, essai iPhone (désactivé par défaut) : FEXDARWIN_GUARD_EXCLUDE="début:taille;…" (hexadécimal) retire du
++// compte les régions entièrement comprises dans ces plages, c'est-à-dire l'arène JIT (une région par page de 16 Kio,
++// RX et alias RW, fixes après la préparation par StikDebug). Le reste du processus reste compté, limite 200000.
++struct ExcludedRange { uint64_t Start, End; };
++static const std::vector<ExcludedRange>& GuardExcluded() {
++  static const std::vector<ExcludedRange> R = [] {
++    std::vector<ExcludedRange> V;
++    const char* E = getenv("FEXDARWIN_GUARD_EXCLUDE");
++    while (E && *E) {
++      char* End;
++      const uint64_t Start = strtoull(E, &End, 16);
++      if (*End != ':') break;
++      const uint64_t Size = strtoull(End + 1, &End, 16);
++      if (Size) V.push_back({Start, Start + Size});
++      if (*End != ';') break;
++      E = End + 1;
++    }
++    return V;
++  }();
++  return R;
++}
++
+ uint64_t CountOwnRegions(uint64_t Limit) {
+   mach_vm_address_t Addr = 0;
+   uint64_t N = 0;
++  const auto& Excluded = GuardExcluded();
+   while (N < Limit) {
+     mach_vm_size_t Size = 0;
+     natural_t Depth = 0;
+@@ -347,7 +370,9 @@
+         KERN_SUCCESS) {
+       break;
+     }
+-    ++N;
++    bool Skip = false;
++    for (const auto& X : Excluded) Skip |= Addr >= X.Start && Addr + Size <= X.End;
++    if (!Skip) ++N;
+     Addr += Size;
+   }
+   return N;

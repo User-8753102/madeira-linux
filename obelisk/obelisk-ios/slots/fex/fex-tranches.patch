@@ -1,0 +1,617 @@
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index a779135a3..d9cdd2ec2 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -848,7 +848,8 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+ 
+   ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+ #ifdef __APPLE__
+-  LoadConstant(ARMEmitter::Size::i64Bit, GUESTBASE, FEXCore::GuestBase);
++  // ADR-0009 : en mode tranches, GUESTBASE contient la table de l'espace.
++  LoadConstant(ARMEmitter::Size::i64Bit, GUESTBASE, FEXCore::GuestSlotTable ? FEXCore::GuestSlotTable : FEXCore::GuestBase);
+ #endif
+ 
+   if (Options.NZCV) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index 95420dbba..77865b03f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -46,15 +46,26 @@ DEF_OP(CASPair) {
+     mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
+     mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
+ #ifdef FEX_GUEST_BASE
+-    CheckGuestAddress(MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize), true);
++    if (!SlotMode()) {
++      CheckGuestAddress(MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize), true);
++    }
+     // Darwin port: translate the guest address. TMP1/TMP2 are taken when Desired was shuffled, TMP3/TMP4 when the destination was.
+     {
+       const bool InPlace = Desired0 == TMP1 && CaspalDst0 == TMP3;
+       const auto HostMem = Desired0 != TMP1 ? TMP1.R() : (CaspalDst0 != TMP3 ? TMP3.R() : MemSrc);
+-      if (InPlace) {
++      if (InPlace && SlotMode()) {
++        // ADR-0009 : GUESTCHECK garde le décalage de la tranche après la traduction (caspal ne
++        // le touche pas), ce qui permet de rendre l'adresse invitée ensuite.
++        ToHost(MemSrc, MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize), true);
++        caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
++        sub(ARMEmitter::Size::i64Bit, MemSrc, MemSrc, GUESTCHECK, ARMEmitter::ShiftType::LSL, 0);
++      } else if (InPlace) {
+         add(ARMEmitter::Size::i64Bit, MemSrc, MemSrc, GUESTBASE, ARMEmitter::ShiftType::LSL, 0);
+         caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
+         sub(ARMEmitter::Size::i64Bit, MemSrc, MemSrc, GUESTBASE, ARMEmitter::ShiftType::LSL, 0);
++      } else if (SlotMode()) {
++        ToHost(HostMem, MemSrc, 2 * IR::OpSizeToSize(IROp->ElementSize), true);
++        caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, HostMem);
+       } else {
+         add(ARMEmitter::Size::i64Bit, HostMem, GUESTBASE, MemSrc, ARMEmitter::ShiftType::LSL, 0);
+         caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, HostMem);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 57d0840b4..e2a32a8cc 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -365,8 +365,9 @@ DEF_OP(ValidateCode) {
+   auto BaseReg = TMP2;
+   auto TmpDataReg = TMP3;
+ #ifdef FEX_GUEST_BASE
+-  CheckGuestAddress(Base, len);
+-  add(ARMEmitter::Size::i64Bit, BaseReg, GUESTBASE, Base, ARMEmitter::ShiftType::LSL, 0);
++  // ADR-0009 : en mode tranches, seule la tranche du début est contrôlée ; un bloc à cheval
++  // sur deux tranches non contiguës côté hôte faute sur la garde (limite connue).
++  ToHost(BaseReg, Base, len, false);
+ #else
+   mov(ARMEmitter::Size::i64Bit, BaseReg, Base);
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/JIT/GuestSlots.h b/FEXCore/Source/Interface/Core/JIT/GuestSlots.h
+new file mode 100644
+index 000000000..b1dcdb76f
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/JIT/GuestSlots.h
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: MIT
++// ADR-0009 (obelisk-ios, patch privé) : traduction d'adresse invitée par table de tranches.
++// Copié dans FEXCore/Source/Interface/Core/JIT/GuestSlots.h par slots/fex/apply.sh.
++//
++// Mode actif quand FEXCore::GuestSlotTable != 0 au moment où le JIT génère le code (comme
++// GuestBase et GuestSize). Le registre GUESTBASE (x24) contient alors l'adresse de la table
++// et non plus une base : hôte(g) = g + table[g >> Shift], entrée 0 = tranche sans hôte.
++// Shift et RevBits viennent de la réserve (gs_pool_shift, gs_pool_rev_bits) et sont émis en
++// immédiats : le code généré n'est valable que pour la réserve qui l'a vu naître.
++#pragma once
++
++#include <CodeEmitter/Emitter.h>
++
++#include <cstdint>
++
++namespace FEXCore::CPU::GuestSlots {
++constexpr uint32_t GuestBits = 47;    // = GS_GUEST_BITS de slots/guest_slots.h
++constexpr uint32_t DefaultShift = 26; // = GS_SHIFT_DEFAULT
++constexpr uint32_t MinShift = 21, MaxShift = 30;     // = GS_SHIFT_MIN, GS_SHIFT_MAX
++constexpr uint32_t MinRevBits = 9, MaxRevBits = 20;  // = GS_REV_BITS_MIN, GS_REV_BITS_MAX
++
++// Géométrie de la réserve : tranche de 2^Shift octets, table inverse de 2^RevBits entrées,
++// posée juste sous la table (RevBytes octets).
++struct Layout {
++  uint32_t Shift = DefaultShift;
++  uint32_t RevBits = 13;
++  constexpr uint64_t RevBytes() const {
++    return uint64_t {8} << RevBits;
++  }
++  // Bornes de l'émetteur : REP compare Count >> (Shift - log2(taille)), et la table inverse est
++  // atteinte par sub #RevBytes/4096, lsl #12 (multiple de 4 Kio, immédiat sur 12 bits).
++  constexpr bool Valid() const {
++    return Shift >= MinShift && Shift <= MaxShift && RevBits >= MinRevBits && RevBits <= MaxRevBits;
++  }
++};
++
++// BRK des pointeurs hôtes qui avancent (REP, éléments vectoriels) et sortent de la tranche
++// active de l'espace : 0x6200 | 0x100 si le pas est négatif | 0x20 écriture | registre. Le
++// gestionnaire de signal retrouve l'adresse invitée, la retraduit et reprend (rebase), ou
++// livre SIGSEGV si elle n'a pas d'hôte. Distinct de 0x6000..0x61ff (J1.6).
++constexpr uint16_t BrkWalk = 0x6200;
++
++inline void EmitConstant(ARMEmitter::Emitter& E, ARMEmitter::Register Dst, uint64_t V) {
++  E.movz(ARMEmitter::Size::i64Bit, Dst, V & 0xffff, 0);
++  for (uint32_t Shift = 16; Shift < 64; Shift += 16) {
++    if ((V >> Shift) & 0xffff) {
++      E.movk(ARMEmitter::Size::i64Bit, Dst, (V >> Shift) & 0xffff, Shift);
++    }
++  }
++}
++
++// Out = rev[(Host - PoolBase) >> Shift] de l'espace courant : son décalage si Host est dans une
++// tranche active de cet espace, 0 sinon (y compris hors de la réserve, voir GS_POOL_MAX_SLOTS).
++// Out doit différer de Host et de Table. NZCV intact.
++inline void EmitRevLookup(ARMEmitter::Emitter& E, ARMEmitter::Register Out, ARMEmitter::Register Host,
++                          ARMEmitter::Register Table, uint64_t PoolBase, const Layout& L) {
++  static_assert((uint64_t {8} << MinRevBits) % 4096 == 0 && (uint64_t {8} << MaxRevBits) / 4096 < 4096);
++  EmitConstant(E, Out, PoolBase);
++  E.sub(ARMEmitter::Size::i64Bit, Out, Host, Out, ARMEmitter::ShiftType::LSL, 0);
++  E.ubfx(ARMEmitter::Size::i64Bit, Out, Out, L.Shift, L.RevBits);
++  E.add(ARMEmitter::Size::i64Bit, Out, Table, Out, ARMEmitter::ShiftType::LSL, 3);
++  E.sub(ARMEmitter::Size::i64Bit, Out, Out, L.RevBytes() / 4096, true);
++  E.ldr(Out.X(), Out, 0);
++}
++
++// Contrôle d'un pointeur hôte qui avance : BRK BrkWalk|Flags|Host si Host n'est plus dans une
++// tranche active de l'espace. Utilise Check. NZCV intact.
++inline void EmitWalkCheck(ARMEmitter::Emitter& E, ARMEmitter::Register Host, ARMEmitter::Register Table,
++                          ARMEmitter::Register Check, uint64_t PoolBase, const Layout& L, bool Write, bool Backward) {
++  ARMEmitter::ForwardLabel Good {};
++  EmitRevLookup(E, Check, Host, Table, PoolBase, L);
++  (void)E.cbnz(ARMEmitter::Size::i64Bit, Check, &Good);
++  E.brk(BrkWalk | (Backward ? 0x100 : 0) | (Write ? 0x20 : 0) | Host.Idx());
++  (void)E.Bind(&Good);
++}
++
++// Traduit Guest en Dst. Sur tranche sans hôte ou adresse >= 2^47 : BRK BrkImm, qui porte le
++// registre invité, intact (le gestionnaire de signal lit l'adresse invitée dedans). Ne touche
++// ni NZCV ni aucun registre autre que Check et Dst. Dst peut être Guest : le BRK précède l'écriture.
++// Séquence exécutée et vérifiée par slots/tests/test_xlate_arm64.c.
++inline void EmitTranslate(ARMEmitter::Emitter& E, ARMEmitter::Register Dst, ARMEmitter::Register Guest,
++                          ARMEmitter::Register Table, ARMEmitter::Register Check, const Layout& L, uint16_t BrkImm) {
++  ARMEmitter::ForwardLabel Bad {}, Done {};
++  E.lsr(ARMEmitter::Size::i64Bit, Check, Guest, GuestBits);
++  (void)E.cbnz(ARMEmitter::Size::i64Bit, Check, &Bad);
++  E.lsr(ARMEmitter::Size::i64Bit, Check, Guest, L.Shift);
++  E.ldr(Check.X(), Table, Check, ARMEmitter::ExtendedType::LSL_64, 3);
++  (void)E.cbz(ARMEmitter::Size::i64Bit, Check, &Bad);
++  E.add(ARMEmitter::Size::i64Bit, Dst, Guest, Check, ARMEmitter::ShiftType::LSL, 0);
++  (void)E.b(&Done);
++  (void)E.Bind(&Bad);
++  E.brk(BrkImm);
++  (void)E.Bind(&Done);
++}
++} // namespace FEXCore::CPU::GuestSlots
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 29d7d8a..8bf16d5 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -11,6 +11,7 @@ $end_info$
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
++#include "Interface/Core/JIT/GuestSlots.h"
+ #include "Interface/Core/JIT/Relocations.h"
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IntrusiveIRList.h"
+@@ -133,11 +134,69 @@ private:
+   }
+ 
+ 
++  // ADR-0009 : mode table de tranches, décidé quand le code est généré.
++  static bool SlotMode() {
++#ifdef FEX_GUEST_BASE
++    return FEXCore::GuestSlotTable != 0;
++#else
++    return false;
++#endif
++  }
++
++#ifdef FEX_GUEST_BASE
++  // Géométrie de la réserve, émise en immédiats. Hors bornes : erreur de configuration de
++  // l'hôte, pas un accès à laisser passer.
++  static GuestSlots::Layout SlotLayout() {
++    const GuestSlots::Layout L {FEXCore::GuestSlotShift, FEXCore::GuestSlotRevBits};
++    if (!L.Valid()) {
++      ERROR_AND_DIE_FMT("ADR-0009: géométrie de réserve invalide (shift {}, rev {})", L.Shift, L.RevBits);
++    }
++    return L;
++  }
++#endif
++
++  // Dst = hôte(Guest), accès de Bytes octets contrôlé. Mode linéaire : borne J1.6 puis
++  // GUESTBASE + Guest. Mode tranches : table, BRK 0x6000 sur tranche sans hôte ; le
++  // débordement d'une tranche faute sur la garde qui la suit (invariant de guest_slots).
++  void ToHost(ARMEmitter::Register Dst, ARMEmitter::Register Guest, uint64_t Bytes, bool Write, bool Stack = false) {
++#ifdef FEX_GUEST_BASE
++    if (SlotMode()) {
++      GuestSlots::EmitTranslate(*this, Dst, Guest, GUESTBASE, GUESTCHECK, SlotLayout(),
++                                0x6000 | (Stack ? 0x100 : 0) | (Write ? 0x20 : 0) | Guest.Idx());
++      return;
++    }
++    CheckGuestAddress(Guest, Bytes, Write, false, Stack);
++    add(ARMEmitter::Size::i64Bit, Dst, GUESTBASE, Guest, ARMEmitter::ShiftType::LSL, 0);
++#else
++    if (Dst != Guest) mov(ARMEmitter::Size::i64Bit, Dst, Guest);
++#endif
++  }
++
++  // Contrôle d'un pointeur hôte qui avance élément par élément (boucles REP lentes,
++  // éléments vectoriels masqués). Mode tranches : BRK 0x6200 dès qu'il quitte la suite de
++  // tranches de l'espace ; le gestionnaire retraduit (rebase) ou livre la faute.
++  void CheckWalk(ARMEmitter::Register Host, uint64_t Bytes, bool Write, bool Backward) {
++#ifdef FEX_GUEST_BASE
++    if (SlotMode()) {
++      GuestSlots::EmitWalkCheck(*this, Host, GUESTBASE, GUESTCHECK, FEXCore::GuestSlotPoolBase, SlotLayout(), Write, Backward);
++      return;
++    }
++#endif
++    CheckGuestAddress(Host, Bytes, Write, true);
++  }
++
+   // Check the complete access before touching host memory. No NZCV, SP or guest
+   // register is changed. BRK 0x6xxx carries the address register and its kind.
+   void CheckGuestAddress(ARMEmitter::Register Addr, uint64_t Bytes = 1,
+                          bool Write = false, bool Host = false, bool Stack = false) {
+ #ifdef FEX_GUEST_BASE
++    if (SlotMode()) {
++      // Adresse hôte issue d'une traduction, sans décalage ajouté ensuite : la tranche est
++      // déjà contrôlée, un débordement faute sur la garde. Une adresse invitée doit passer
++      // par ToHost : un site oublié est une erreur de génération, pas un accès silencieux.
++      if (!Host) ERROR_AND_DIE_FMT("ADR-0009: CheckGuestAddress invité sans ToHost");
++      return;
++    }
+     if (!FEXCore::GuestSize) return;
+     ARMEmitter::ForwardLabel Bad {}, Good {};
+     if (Host) {
+@@ -163,6 +222,36 @@ private:
+                         uint64_t Bytes, int Direction, ARMEmitter::Register Last,
+                         ARMEmitter::BiDirectionalLabel* Slow) {
+ #ifdef FEX_GUEST_BASE
++    if (SlotMode()) {
++      // Chemin rapide seulement si la plage tient sur au plus une tranche (2^Shift octets) : ses
++      // deux bouts sont alors dans la même tranche hôte ou deux voisines, et des décalages
++      // égaux dans la table inverse de l'espace veulent dire la même suite contiguë.
++      const auto Shift = FEXCore::ilog2(Bytes);
++      const auto L = SlotLayout();
++      lsr(ARMEmitter::Size::i64Bit, GUESTCHECK, Count, L.Shift - Shift);
++      (void)cbnz(ARMEmitter::Size::i64Bit, GUESTCHECK, Slow);
++      sub(ARMEmitter::Size::i64Bit, Last, Count, 1);
++      if (Direction > 0) {
++        add(ARMEmitter::Size::i64Bit, Last, Addr, Last, ARMEmitter::ShiftType::LSL, Shift);
++        if (Bytes > 1) add(ARMEmitter::Size::i64Bit, Last, Last, Bytes - 1);
++      } else {
++        sub(ARMEmitter::Size::i64Bit, Last, Addr, Last, ARMEmitter::ShiftType::LSL, Shift);
++      }
++      GuestSlots::EmitRevLookup(*this, GUESTCHECK, Last, GUESTBASE, FEXCore::GuestSlotPoolBase, L);
++      GuestSlots::EmitRevLookup(*this, Last, Addr, GUESTBASE, FEXCore::GuestSlotPoolBase, L);
++      (void)cbz(ARMEmitter::Size::i64Bit, Last, Slow);
++      sub(ARMEmitter::Size::i64Bit, GUESTCHECK, GUESTCHECK, Last, ARMEmitter::ShiftType::LSL, 0);
++      (void)cbnz(ARMEmitter::Size::i64Bit, GUESTCHECK, Slow);
++      if (Direction < 0 && Bytes > 1) {
++        // The first element of a backwards walk extends above its starting address.
++        add(ARMEmitter::Size::i64Bit, GUESTCHECK, Addr, Bytes - 1);
++        GuestSlots::EmitRevLookup(*this, Last, GUESTCHECK, GUESTBASE, FEXCore::GuestSlotPoolBase, L);
++        GuestSlots::EmitRevLookup(*this, GUESTCHECK, Addr, GUESTBASE, FEXCore::GuestSlotPoolBase, L);
++        sub(ARMEmitter::Size::i64Bit, GUESTCHECK, GUESTCHECK, Last, ARMEmitter::ShiftType::LSL, 0);
++        (void)cbnz(ARMEmitter::Size::i64Bit, GUESTCHECK, Slow);
++      }
++      return;
++    }
+     if (!FEXCore::GuestSize) return;
+     const auto Shift = FEXCore::ilog2(Bytes);
+     lsr(ARMEmitter::Size::i64Bit, GUESTCHECK, Count, 47 - Shift);
+@@ -235,8 +324,7 @@ private:
+   ARMEmitter::Register GuestPtr(ARMEmitter::Register Guest, [[maybe_unused]] ARMEmitter::Register Tmp,
+                                 uint64_t Bytes = 1, bool Write = false) {
+ #ifdef FEX_GUEST_BASE
+-    CheckGuestAddress(Guest, Bytes, Write);
+-    add(ARMEmitter::Size::i64Bit, Tmp, GUESTBASE, Guest, ARMEmitter::ShiftType::LSL, 0);
++    ToHost(Tmp, Guest, Bytes, Write);
+     return Tmp;
+ #else
+     return Guest;
+@@ -498,7 +586,11 @@ private:
+     const bool HostBase = OffsetScale & IR::OffsetScaleHostBase;
+     const bool Host = HostBase || IsHostAddress(Addr);
+     const bool Context = !HostBase && Host && IR->GetOp<IR::IROp_Header>(Addr)->Op != IR::IROps::OP_GUESTTOHOST;
+-    if (FEXCore::GuestSize && !Offset.IsInvalid() && !Context) {
++    if (SlotMode() && Host && !Offset.IsInvalid() && !Context) {
++      // ADR-0009 : le dispatcher doit calculer l'adresse invitée complète avant ToHost.
++      ERROR_AND_DIE_FMT("ADR-0009: décalage appliqué après la traduction");
++    }
++    if ((FEXCore::GuestSize || SlotMode()) && !Offset.IsInvalid() && !Context) {
+       const auto EA = ApplyMemOperand(AccessSize, GetReg(Addr), Tmp, Offset, OffsetType, OffsetScale & ~IR::OffsetScaleFlags);
+       Offset = IR::OrderedNodeWrapper::WrapOffset(0);
+       if (Host) {
+@@ -518,7 +610,10 @@ private:
+ #ifdef FEX_GUEST_BASE
+     const bool Host = IsHostAddress(Addr);
+     const bool Context = Host && IR->GetOp<IR::IROp_Header>(Addr)->Op != IR::IROps::OP_GUESTTOHOST;
+-    if (FEXCore::GuestSize && Offset && !Context) {
++    if (SlotMode() && Host && Offset && !Context) {
++      ERROR_AND_DIE_FMT("ADR-0009: décalage de paire appliqué après la traduction");
++    }
++    if ((FEXCore::GuestSize || SlotMode()) && Offset && !Context) {
+       LoadConstant(ARMEmitter::Size::i64Bit, Tmp, Offset);
+       add(ARMEmitter::Size::i64Bit, Tmp, GetReg(Addr), Tmp, ARMEmitter::ShiftType::LSL, 0);
+       Offset = 0;
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 77b8ee358..7675ae072 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -354,6 +354,12 @@ DEF_OP(GuestToHost) {
+   const auto Dst = GetReg(Node);
+   const auto Src = GetReg(Op->Addr);
+ #ifdef FEX_GUEST_BASE
++  if (SlotMode()) {
++    // ADR-0009 : le dispatcher n'émet plus GuestToHost en mode tranches (l'écriture serait
++    // inconnue au BRK) ; reste correct si un autre chemin en produit un.
++    ToHost(Dst, Src, 1, false);
++    return;
++  }
+   add(ARMEmitter::Size::i64Bit, Dst, GUESTBASE, Src, ARMEmitter::ShiftType::LSL, 0);
+ #else
+   mov(ARMEmitter::Size::i64Bit, Dst, Src);
+@@ -898,7 +904,13 @@ DEF_OP(VLoadVectorMasked) {
+   const auto MaskReg = GetVReg(Op->Mask);
+   auto MemReg = GetReg(Op->Addr);
+ #ifdef FEX_GUEST_BASE
+-  add(ARMEmitter::Size::i64Bit, TMP3, GUESTBASE, MemReg, ARMEmitter::ShiftType::LSL, 0);
++  if (SlotMode()) {
++    // ADR-0009 : la tranche de la base doit avoir un hôte, même si aucun élément n'est
++    // actif (limite connue : faute en trop si le masque est nul sur une tranche vide).
++    ToHost(TMP3, MemReg, 1, false);
++  } else {
++    add(ARMEmitter::Size::i64Bit, TMP3, GUESTBASE, MemReg, ARMEmitter::ShiftType::LSL, 0);
++  }
+   MemReg = TMP3;
+ #endif
+ 
+@@ -965,7 +977,7 @@ DEF_OP(VLoadVectorMasked) {
+       // If the sign bit is zero then skip the load
+       ARMEmitter::ForwardLabel Skip {};
+       (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+-      CheckGuestAddress(TempMemReg, IR::OpSizeToSize(IROp->ElementSize), false, true);
++      CheckWalk(TempMemReg, IR::OpSizeToSize(IROp->ElementSize), false, false);
+       // Do the gather load for this element into the destination
+       switch (IROp->ElementSize) {
+       case IR::OpSize::i8Bit: ld1<ARMEmitter::SubRegSize::i8Bit>(TempDst.Q(), i, TempMemReg); break;
+@@ -1006,7 +1018,13 @@ DEF_OP(VStoreVectorMasked) {
+   const auto MaskReg = GetVReg(Op->Mask);
+   auto MemReg = GetReg(Op->Addr);
+ #ifdef FEX_GUEST_BASE
+-  add(ARMEmitter::Size::i64Bit, TMP3, GUESTBASE, MemReg, ARMEmitter::ShiftType::LSL, 0);
++  if (SlotMode()) {
++    // ADR-0009 : la tranche de la base doit avoir un hôte, même si aucun élément n'est
++    // actif (limite connue : faute en trop si le masque est nul sur une tranche vide).
++    ToHost(TMP3, MemReg, 1, false);
++  } else {
++    add(ARMEmitter::Size::i64Bit, TMP3, GUESTBASE, MemReg, ARMEmitter::ShiftType::LSL, 0);
++  }
+   MemReg = TMP3;
+ #endif
+   if (HostSupportsSVE128 || HostSupportsSVE256) {
+@@ -1071,7 +1089,7 @@ DEF_OP(VStoreVectorMasked) {
+       // If the sign bit is zero then skip the load
+       ARMEmitter::ForwardLabel Skip {};
+       (void)tbz(WorkingReg, ElementSizeInBits - 1, &Skip);
+-      CheckGuestAddress(TempMemReg, IR::OpSizeToSize(IROp->ElementSize), true, true);
++      CheckWalk(TempMemReg, IR::OpSizeToSize(IROp->ElementSize), true, false);
+       // Do the gather load for this element into the destination
+       switch (IROp->ElementSize) {
+       case IR::OpSize::i8Bit: st1<ARMEmitter::SubRegSize::i8Bit>(RegData.Q(), i, TempMemReg); break;
+@@ -1191,8 +1209,7 @@ void Arm64JITCore::Emulate128BitGather(IR::OpSize Size, IR::OpSize ElementSize,
+     }
+ 
+ #ifdef FEX_GUEST_BASE
+-    CheckGuestAddress(TempMemReg, IR::OpSizeToSize(ElementSize));
+-    add(ARMEmitter::Size::i64Bit, TempMemReg, TempMemReg, GUESTBASE, ARMEmitter::ShiftType::LSL, 0);
++    ToHost(TempMemReg, TempMemReg, IR::OpSizeToSize(ElementSize), false);
+ #endif
+     // Now that the address is calculated. Do the load.
+     switch (ElementSize) {
+@@ -1532,8 +1549,13 @@ DEF_OP(Push) {
+   const auto Dst = GetReg(Node);
+ 
+   sub(ARMEmitter::Size::i64Bit, TMP1, AddrSrc, ValueSize);
+-  CheckGuestAddress(TMP1, ValueSize, true, false, true);
+-  const ARMEmitter::ExtendedMemOperand Mem(GUESTBASE, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
++  if (SlotMode()) {
++    ToHost(TMP2, TMP1, ValueSize, true, true);
++  } else {
++    CheckGuestAddress(TMP1, ValueSize, true, false, true);
++  }
++  const ARMEmitter::ExtendedMemOperand Mem = SlotMode() ? ARMEmitter::ExtendedMemOperand(TMP2, ARMEmitter::IndexType::OFFSET, 0) :
++                                                          ARMEmitter::ExtendedMemOperand(GUESTBASE, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
+   switch (ValueSize) {
+   case 1: strb(Src.W(), Mem); break;
+   case 2: strh(Src.W(), Mem); break;
+@@ -1637,8 +1659,7 @@ DEF_OP(PushTwo) {
+   const auto Dst = GetReg(Op->Addr);
+ 
+   sub(ARMEmitter::Size::i64Bit, TMP1, Dst, 2 * ValueSize);
+-  CheckGuestAddress(TMP1, 2 * ValueSize, true, false, true);
+-  add(ARMEmitter::Size::i64Bit, TMP2, GUESTBASE, TMP1, ARMEmitter::ShiftType::LSL, 0);
++  ToHost(TMP2, TMP1, 2 * ValueSize, true, true);
+   switch (ValueSize) {
+   case 4: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), TMP2, 0); break;
+   case 8: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), TMP2, 0); break;
+@@ -1678,8 +1699,13 @@ DEF_OP(Pop) {
+ 
+   LOGMAN_THROW_A_FMT(Dst != Addr, "Invalid");
+ 
+-  CheckGuestAddress(Addr, Size, false, false, true);
+-  const ARMEmitter::ExtendedMemOperand Mem(GUESTBASE, Addr.X(), ARMEmitter::ExtendedType::LSL_64, 0);
++  if (SlotMode()) {
++    ToHost(TMP1, Addr, Size, false, true);
++  } else {
++    CheckGuestAddress(Addr, Size, false, false, true);
++  }
++  const ARMEmitter::ExtendedMemOperand Mem = SlotMode() ? ARMEmitter::ExtendedMemOperand(TMP1, ARMEmitter::IndexType::OFFSET, 0) :
++                                                          ARMEmitter::ExtendedMemOperand(GUESTBASE, Addr.X(), ARMEmitter::ExtendedType::LSL_64, 0);
+   switch (Size) {
+   case 1: ldrb(Dst.W(), Mem); break;
+   case 2: ldrh(Dst.W(), Mem); break;
+@@ -1737,8 +1763,7 @@ DEF_OP(PopTwo) {
+   LOGMAN_THROW_A_FMT(Dst1 != Addr && Dst2 != Addr, "Invalid");
+   LOGMAN_THROW_A_FMT(Dst1 != Dst2, "Invalid");
+ 
+-  CheckGuestAddress(Addr, 2 * Size, false, false, true);
+-  add(ARMEmitter::Size::i64Bit, TMP1, GUESTBASE, Addr, ARMEmitter::ShiftType::LSL, 0);
++  ToHost(TMP1, Addr, 2 * Size, false, true);
+   switch (Size) {
+   case 4: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.W(), Dst2.W(), TMP1, 0); break;
+   case 8: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.X(), Dst2.X(), TMP1, 0); break;
+@@ -2024,7 +2049,16 @@ DEF_OP(MemSet) {
+   mov(TMP1, Length.X());
+   if (Op->Prefix.IsInvalid()) {
+ #ifdef FEX_GUEST_BASE
+-    add(ARMEmitter::Size::i64Bit, TMP2, GUESTBASE, MemReg, ARMEmitter::ShiftType::LSL, 0);
++    if (SlotMode()) {
++      // ADR-0009 : REP avec RCX = 0 ne touche pas la mémoire, donc pas de traduction (ni de
++      // BRK) dans ce cas ; TMP2 n'est pas lu.
++      ARMEmitter::ForwardLabel NoCount {};
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoCount);
++      ToHost(TMP2, MemReg, 1, true);
++      (void)Bind(&NoCount);
++    } else {
++      add(ARMEmitter::Size::i64Bit, TMP2, GUESTBASE, MemReg, ARMEmitter::ShiftType::LSL, 0);
++    }
+ #else
+     (void)GuestPtr(MemReg, TMP2);
+ #endif
+@@ -2036,7 +2070,14 @@ DEF_OP(MemSet) {
+     const auto Prefix = GetReg(Op->Prefix);
+     add(TMP2, Prefix.X(), MemReg.X());
+ #ifdef FEX_GUEST_BASE
+-    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, GUESTBASE, ARMEmitter::ShiftType::LSL, 0);
++    if (SlotMode()) {
++      ARMEmitter::ForwardLabel NoCount {};
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoCount);
++      ToHost(TMP2, TMP2, 1, true);
++      (void)Bind(&NoCount);
++    } else {
++      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, GUESTBASE, ARMEmitter::ShiftType::LSL, 0);
++    }
+ #endif
+   }
+ 
+@@ -2209,7 +2250,7 @@ DEF_OP(MemSet) {
+     }
+ 
+     (void)Bind(&AgainInternal);
+-    CheckGuestAddress(TMP2, Size, true, true);
++    CheckWalk(TMP2, Size, true, IsBackwards);
+     if (IsAtomic) {
+       MemStoreTSO(Value, Size, SizeDirection);
+     } else {
+@@ -2274,8 +2315,16 @@ DEF_OP(MemCpy) {
+ 
+   mov(TMP1, Length.X());
+ #ifdef FEX_GUEST_BASE
+-  add(ARMEmitter::Size::i64Bit, TMP2, GUESTBASE, MemRegDest, ARMEmitter::ShiftType::LSL, 0);
+-  add(ARMEmitter::Size::i64Bit, TMP3, GUESTBASE, MemRegSrc, ARMEmitter::ShiftType::LSL, 0);
++  if (SlotMode()) {
++    ARMEmitter::ForwardLabel NoCount {};
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoCount);
++    ToHost(TMP2, MemRegDest, 1, true);
++    ToHost(TMP3, MemRegSrc, 1, false);
++    (void)Bind(&NoCount);
++  } else {
++    add(ARMEmitter::Size::i64Bit, TMP2, GUESTBASE, MemRegDest, ARMEmitter::ShiftType::LSL, 0);
++    add(ARMEmitter::Size::i64Bit, TMP3, GUESTBASE, MemRegSrc, ARMEmitter::ShiftType::LSL, 0);
++  }
+ #else
+   mov(TMP2, MemRegDest.X());
+   mov(TMP3, MemRegSrc.X());
+@@ -2519,8 +2568,8 @@ DEF_OP(MemCpy) {
+     }
+ 
+     (void)Bind(&AgainInternal);
+-    CheckGuestAddress(TMP3, Size, false, true);
+-    CheckGuestAddress(TMP2, Size, true, true);
++    CheckWalk(TMP3, Size, false, IsBackwards);
++    CheckWalk(TMP2, Size, true, IsBackwards);
+     if (IsAtomic) {
+       MemCpyTSO(Size, SizeDirection);
+     } else {
+@@ -2635,7 +2684,7 @@ DEF_OP(CacheLineZero) {
+ 
+ DEF_OP(Prefetch) {
+ #ifdef FEX_GUEST_BASE
+-  if (FEXCore::GuestSize) return;
++  if (FEXCore::GuestSize || SlotMode()) return;
+ #endif
+   auto Op = IROp->C<IR::IROp_Prefetch>();
+   const auto MemReg = MemPtr(Op->Addr, TMP1, 1, false);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 57fd1fda1..2c82dc338 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -2631,9 +2631,13 @@ private:
+     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+ #ifdef FEX_GUEST_BASE
+     AddressMode B {};
+-    B.Base = _GuestToHost(LoadEffectiveAddress(this, A, GetGPROpSize(), true, false));
++    // ADR-0009 : en mode tranches, l'opération mémoire traduit elle-même l'adresse invitée
++    // complète (et connaît le sens lecture/écriture pour la faute).
++    const bool Slots = FEXCore::GuestSlotTable != 0;
++    const Ref EA = LoadEffectiveAddress(this, A, GetGPROpSize(), true, false);
++    B.Base = Slots ? EA : _GuestToHost(EA);
+     B.Index = InvalidNode;
+-    const uint8_t Scale = OffsetScaleHostBase | 1;
++    const uint8_t Scale = Slots ? 1 : (OffsetScaleHostBase | 1);
+ #else
+     auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+     const uint8_t Scale = WithHostBase(B);
+@@ -2706,9 +2710,13 @@ private:
+     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+ #ifdef FEX_GUEST_BASE
+     AddressMode B {};
+-    B.Base = _GuestToHost(LoadEffectiveAddress(this, A, GetGPROpSize(), true, false));
++    // ADR-0009 : en mode tranches, l'opération mémoire traduit elle-même l'adresse invitée
++    // complète (et connaît le sens lecture/écriture pour la faute).
++    const bool Slots = FEXCore::GuestSlotTable != 0;
++    const Ref EA = LoadEffectiveAddress(this, A, GetGPROpSize(), true, false);
++    B.Base = Slots ? EA : _GuestToHost(EA);
+     B.Index = InvalidNode;
+-    const uint8_t Scale = OffsetScaleHostBase | 1;
++    const uint8_t Scale = Slots ? 1 : (OffsetScaleHostBase | 1);
+ #else
+     auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+     const uint8_t Scale = WithHostBase(B);
+diff --git a/FEXCore/include/FEXCore/Utils/GuestBase.h b/FEXCore/include/FEXCore/Utils/GuestBase.h
+index f3ff6543b..3e057e6f6 100644
+--- a/FEXCore/include/FEXCore/Utils/GuestBase.h
++++ b/FEXCore/include/FEXCore/Utils/GuestBase.h
+@@ -11,16 +11,49 @@ namespace FEXCore {
+ inline uint64_t GuestBase = 0;
+ // Zero keeps the identity-mode witnesses unchanged. Set before creating the core.
+ inline uint64_t GuestSize = 0;
++// ADR-0009 (obelisk-ios, patch privé) : mode table de tranches. Non nul = adresse de la table
++// de l'espace (slots/guest_slots.h) ; GUESTBASE contient alors cette table et hôte(g) =
++// g + table[g >> GuestSlotShift]. GuestSlotPoolBase = base de la réserve hôte (table inverse
++// du JIT). GuestSlotShift et GuestSlotRevBits = gs_pool_shift et gs_pool_rev_bits de la
++// réserve. Fixés avant de créer le cœur, comme GuestBase et GuestSize.
++inline uint64_t GuestSlotTable = 0;
++inline uint64_t GuestSlotPoolBase = 0;
++// Traduction inverse d'une adresse hôte en faute (gs_h2g), fournie par l'hôte.
++inline bool (*GuestSlotH2G)(uint64_t Host, uint64_t* Guest) = nullptr;
++inline uint32_t GuestSlotShift = 26;
++inline uint32_t GuestSlotRevBits = 13;
++inline int64_t GuestSlotDelta(uint64_t Guest) {
++  if (Guest >> 47) return 0;
++  return __atomic_load_n(reinterpret_cast<const int64_t*>(GuestSlotTable) + (Guest >> GuestSlotShift), __ATOMIC_ACQUIRE);
++}
+ inline bool GuestRangeValid(uint64_t Guest, uint64_t Bytes = 1) {
++  if (GuestSlotTable) {
++    // Toutes les tranches traversées ont un hôte, et le même décalage (hôte contigu).
++    if (!Bytes || Guest >> 47 || Bytes > (1ULL << 47) - Guest) return false;
++    const int64_t D = GuestSlotDelta(Guest);
++    if (!D) return false;
++    for (uint64_t S = (Guest >> GuestSlotShift) + 1; S <= (Guest + Bytes - 1) >> GuestSlotShift; S++) {
++      if (GuestSlotDelta(S << GuestSlotShift) != D) return false;
++    }
++    return true;
++  }
+   return !GuestSize || (Guest < GuestSize && Bytes <= GuestSize - Guest);
+ }
+ // Capacity of the per-thread host descriptor table (fexdarwin GuestThread::Gdt), which
+ // both GDT and LDT selectors index. A selector past it raises #GP in the JIT.
+ constexpr uint64_t GuestDescriptorTableBytes = 32 * 8;
+ inline void* G2H(uint64_t Guest) {
++  if (GuestSlotTable) {
++    const int64_t D = GuestSlotDelta(Guest);
++    return reinterpret_cast<void*>(D ? Guest + D : 0);
++  }
+   return reinterpret_cast<void*>(GuestRangeValid(Guest) ? GuestBase + Guest : 0);
+ }
+ inline uint64_t H2G(const void* Host) {
++  if (GuestSlotTable) {
++    uint64_t G = 0;
++    return GuestSlotH2G && GuestSlotH2G(reinterpret_cast<uint64_t>(Host), &G) ? G : ~0ULL;
++  }
+   return reinterpret_cast<uint64_t>(Host) - GuestBase;
+ }
+ #else

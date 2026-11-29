@@ -1,0 +1,8 @@
+2 processus, 0.10 Gio de projections accessibles
+shift | tranche | tranches | réserve | tables | total adresses
+   21 |   2 Mio |       61 |   0.12 Gio |   1.00 Gio | 1.12 Gio
+   22 |   4 Mio |       33 |   0.14 Gio |   0.50 Gio | 0.64 Gio
+   24 |  16 Mio |       14 |   0.25 Gio |   0.13 Gio | 0.38 Gio
+   26 |  64 Mio |       11 |   0.81 Gio |   0.03 Gio | 0.84 Gio
+   28 | 256 Mio |        8 |   2.50 Gio |   0.01 Gio | 2.51 Gio
+   30 |   1 Gio |        8 |  10.00 Gio |   0.00 Gio | 10.00 Gio

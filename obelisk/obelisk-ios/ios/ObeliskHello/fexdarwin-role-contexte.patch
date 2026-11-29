@@ -1,0 +1,25 @@
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -1102,6 +1102,9 @@
+ }
+ 
+ // Syscall entry in LKD mode. Returns with the guest state updated; the caller does not touch RIP afterwards.
++// ObeliskHello (suite 19) : le nom de tâche LKD identifie le contexte FEX du jeu pour les plafonds par contexte.
++extern "C" void fexdarwin_lkd_task_comm(lkd_task*, char*, unsigned long);
++extern "C" void obh_ctx_role(const void*, const char*);
+ void LkdHandleSyscall(GuestThread* T, FEXCore::Core::CpuStateFrame* Frame) {
+   auto& St = Frame->State;
+   lkd_sysreq Rq;
+@@ -1117,6 +1120,12 @@
+   int64_t Rax = 0;
+   const uint64_t T0 = HitchLog::ProfileEnabled() ? HitchLog::NowNs() : 0;
+   const lkd_disp D = lkd_syscall(T->Task, &Rq, &Rax);
++  static thread_local unsigned RoleTick;
++  if ((++RoleTick & 511) == 1 || (Rq.nr == 157 && Rq.a[0] == 15)) {  // et prctl(PR_SET_NAME)
++    char Name[16] {};
++    fexdarwin_lkd_task_comm(T->Task, Name, sizeof Name);
++    obh_ctx_role(G->CTX.get(), Name);
++  }
+   if (T0) {
+     HitchLog::NoteSyscall(T, Rq.nr, HitchLog::NowNs() - T0);
+     if (D == LKD_RETURN && Rax == -2) HitchLog::NoteMissingPath(Rq.nr, Rq.a);

@@ -1,0 +1,83 @@
+diff --git a/FEXCore/include/FEXCore/Utils/GuestBase.h b/FEXCore/include/FEXCore/Utils/GuestBase.h
+--- a/FEXCore/include/FEXCore/Utils/GuestBase.h
++++ b/FEXCore/include/FEXCore/Utils/GuestBase.h
+@@ -8,25 +8,55 @@
+ namespace FEXCore {
+ #ifdef __APPLE__
+ #define FEX_GUEST_BASE 1
+-inline uint64_t GuestBase = 0;
++#ifdef LKD_MONO_PROCESS
++#define FEX_DOMAIN_LOCAL thread_local
++#else
++#define FEX_DOMAIN_LOCAL
++#endif
++inline FEX_DOMAIN_LOCAL uint64_t GuestBase = 0;
+ // Zero keeps the identity-mode witnesses unchanged. Set before creating the core.
+-inline uint64_t GuestSize = 0;
++inline FEX_DOMAIN_LOCAL uint64_t GuestSize = 0;
+ // ADR-0009 (obelisk-ios, patch privé) : mode table de tranches. Non nul = adresse de la table
+ // de l'espace (slots/guest_slots.h) ; GUESTBASE contient alors cette table et hôte(g) =
+ // g + table[g >> GuestSlotShift]. GuestSlotPoolBase = base de la réserve hôte (table inverse
+ // du JIT). GuestSlotShift et GuestSlotRevBits = gs_pool_shift et gs_pool_rev_bits de la
+ // réserve. Fixés avant de créer le cœur, comme GuestBase et GuestSize.
+-inline uint64_t GuestSlotTable = 0;
+-inline uint64_t GuestSlotPoolBase = 0;
++inline FEX_DOMAIN_LOCAL uint64_t GuestSlotTable = 0;
++inline FEX_DOMAIN_LOCAL uint64_t GuestSlotPoolBase = 0;
+ // Traduction inverse d'une adresse hôte en faute (gs_h2g), fournie par l'hôte.
+-inline bool (*GuestSlotH2G)(uint64_t Host, uint64_t* Guest) = nullptr;
+-inline uint32_t GuestSlotShift = 26;
+-inline uint32_t GuestSlotRevBits = 13;
++inline FEX_DOMAIN_LOCAL bool (*GuestSlotH2G)(uint64_t Host, uint64_t* Guest) = nullptr;
++inline FEX_DOMAIN_LOCAL uint32_t GuestSlotShift = 26;
++inline FEX_DOMAIN_LOCAL uint32_t GuestSlotRevBits = 13;
++struct GuestSlotConfig {
++  uint64_t Table {};
++  uint64_t PoolBase {};
++  bool (*HostToGuest)(uint64_t, uint64_t*) {};
++  uint32_t Shift {26};
++  uint32_t RevBits {13};
++};
++
++inline void InstallGuestSlotConfig(const GuestSlotConfig& Slots) {
++  GuestSlotTable = Slots.Table;
++  GuestSlotPoolBase = Slots.PoolBase;
++  GuestSlotH2G = Slots.HostToGuest;
++  GuestSlotShift = Slots.Shift;
++  GuestSlotRevBits = Slots.RevBits;
++}
++
+ inline int64_t GuestSlotDelta(uint64_t Guest) {
+-  if (Guest >> 47) return 0;
++  if (!GuestSlotTable || Guest >> 47) return 0;
+   return __atomic_load_n(reinterpret_cast<const int64_t*>(GuestSlotTable) + (Guest >> GuestSlotShift), __ATOMIC_ACQUIRE);
+ }
++inline bool DomainActive() {
++#ifdef LKD_MONO_PROCESS
++  return GuestSize != 0 || GuestSlotTable != 0;
++#else
++  return true;
++#endif
++}
++
+ inline bool GuestRangeValid(uint64_t Guest, uint64_t Bytes = 1) {
++  if (!DomainActive()) return false;
+   if (GuestSlotTable) {
+     // Toutes les tranches traversées ont un hôte, et le même décalage (hôte contigu).
+     if (!Bytes || Guest >> 47 || Bytes > (1ULL << 47) - Guest) return false;
+@@ -43,6 +73,7 @@
+ // both GDT and LDT selectors index. A selector past it raises #GP in the JIT.
+ constexpr uint64_t GuestDescriptorTableBytes = 32 * 8;
+ inline void* G2H(uint64_t Guest) {
++  if (!DomainActive()) return nullptr;
+   if (GuestSlotTable) {
+     const int64_t D = GuestSlotDelta(Guest);
+     return reinterpret_cast<void*>(D ? Guest + D : 0);
+@@ -50,6 +81,7 @@
+   return reinterpret_cast<void*>(GuestRangeValid(Guest) ? GuestBase + Guest : 0);
+ }
+ inline uint64_t H2G(const void* Host) {
++  if (!DomainActive()) return ~0ULL;
+   if (GuestSlotTable) {
+     uint64_t G = 0;
+     return GuestSlotH2G && GuestSlotH2G(reinterpret_cast<uint64_t>(Host), &G) ? G : ~0ULL;

@@ -1,0 +1,157 @@
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -27,8 +27,13 @@
+ // OBELISK_JIT_PURGE=1: after a context replaces its code buffer, its next block compilation drops every translation of
+ // the context, so that each thread misses, compiles into the new buffer and releases the old one (ContextImpl::CompileBlock).
+ bool ObeliskJitPurgeEnabled();
++// OBELISK_JIT_MIGRATE=1: on the way out of each guest system call, a thread whose code buffer was replaced moves to the
++// latest one (lookup caches and call-ret stack cleared, as when it compiles), which drops its reference to the old one.
++// A guest syscall ends its block (OP_Syscall jumps to the dispatcher), so no host frame of the thread points into the
++// old buffer there. See ObeliskSyscallThenMigrate in JIT.cpp.
++bool ObeliskJitMigrateEnabled();
+ // With OBELISK_JIT_LOG, counters written as one "stats" line every 5 s for the whole process, then reset.
+-enum class ObeliskStat { Calls, Misses, SingleInst, CodeAllocations, CodeBytes, Invalidations, InvalidatedBytes, Count };
++enum class ObeliskStat { Calls, Misses, SingleInst, CodeAllocations, CodeBytes, Invalidations, InvalidatedBytes, Migrations, Count };
+ void ObeliskJitAdd(ObeliskStat Stat, uint64_t Value);
+
+ struct CodeBuffer {
+@@ -176,6 +181,9 @@
+   // Set when a buffer replaces a previous one; taken by the next compilation when OBELISK_JIT_PURGE=1.
+   std::atomic<bool> StalePurgePending {false};
+
++  // The buffer GetLatest returns, readable without a lock (Latest itself is a plain shared_ptr). Set in AllocateNew.
++  std::atomic<CodeBuffer*> LatestRaw {nullptr};
++
+ private:
+   fextl::shared_ptr<CodeBuffer> Latest;
+
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -64,6 +64,14 @@
+   return Enabled;
+ }
+
++bool ObeliskJitMigrateEnabled() {
++  static const bool Enabled = [] {
++    const char* Value = getenv("OBELISK_JIT_MIGRATE");
++    return Value && Value[0] == '1';
++  }();
++  return Enabled;
++}
++
+ void ObeliskJitAdd(ObeliskStat Stat, uint64_t Value) {
+   static std::atomic<uint64_t> Counters[static_cast<size_t>(ObeliskStat::Count)] {};
+   static std::atomic<uint64_t> Next {0};
+@@ -83,10 +91,10 @@
+     for (size_t i = 0; i < std::size(V); i++) {
+       V[i] = Counters[i].exchange(0, std::memory_order_relaxed);
+     }
+-    char Event[160];
+-    snprintf(Event, sizeof(Event), "stats calls=%llu misses=%llu single=%llu allocs=%llu bytes=%llu inval=%llu inval_bytes=%llu",
++    char Event[192];
++    snprintf(Event, sizeof(Event), "stats calls=%llu misses=%llu single=%llu allocs=%llu bytes=%llu inval=%llu inval_bytes=%llu migr=%llu",
+              (unsigned long long)V[0], (unsigned long long)V[1], (unsigned long long)V[2], (unsigned long long)V[3],
+-             (unsigned long long)V[4], (unsigned long long)V[5], (unsigned long long)V[6]);
++             (unsigned long long)V[4], (unsigned long long)V[5], (unsigned long long)V[6], (unsigned long long)V[7]);
+     ObeliskJitLog(Event, nullptr, nullptr, 0, 0);
+   }
+ }
+@@ -204,6 +212,7 @@
+   ObeliskJitLog("alloc", this, Buffer->GetBufferBase(), Size, 0);
+
+   Latest = Buffer;
++  LatestRaw.store(Buffer.get(), std::memory_order_release);
+
+   OnCodeBufferAllocated(Buffer);
+
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -138,6 +138,15 @@
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+
++    // Obelisk private patch (memory budget), OBELISK_JIT_MIGRATE: true when another thread of this context replaced the
++    // shared code buffer since this thread last took it. One atomic load, no lock.
++    bool IsCodeBufferStale() const {
++      return CurrentCodeBuffer.get() != SharedCodeBuffers.LatestRaw.load(std::memory_order_acquire);
++    }
++    // Moves this thread to the latest code buffer outside of a compilation. Only from the owning thread, in host C++
++    // reached from the dispatcher (no host return address into the old buffer), with CodeInvalidationMutex shared.
++    virtual void MigrateCodeBuffer() {}
++
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -18,6 +18,7 @@
+ #include "Interface/IR/RegisterAllocationData.h"
+
+ #include <FEXCore/Config/Config.h>
++#include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -60,6 +61,8 @@
+   CPUBackend::CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) override;
+
+   void ClearCache() override;
++  void MigrateCodeBuffer() override;
++  static void ObeliskSyscallThenMigrate(FEXCore::HLE::SyscallHandler* Handler, FEXCore::Core::CpuStateFrame* Frame);
+
+   void ClearRelocations() override {
+     Relocations.clear();
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -708,6 +708,10 @@
+       FEXCore::Utils::MemberFunctionToPointerCast PMF(&FEXCore::HLE::SyscallHandler::HandleSyscall);
+       Ptrs.SyscallHandlerObj = reinterpret_cast<uint64_t>(CTX->SyscallHandler);
+       Ptrs.SyscallHandlerFunc = PMF.GetVTableEntry(CTX->SyscallHandler);
++      if (ObeliskJitMigrateEnabled()) {
++        // Same arguments as the member function (x0 = handler, x1 = frame), see ThreadDispatchSyscallHandler.
++        Ptrs.SyscallHandlerFunc = reinterpret_cast<uint64_t>(&ObeliskSyscallThenMigrate);
++      }
+     }
+     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
+     Ptrs.LUDIV = reinterpret_cast<uint64_t>(LUDIV);
+@@ -717,8 +721,40 @@
+
+   CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
+   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
++}
++
++void Arm64JITCore::MigrateCodeBuffer() {
++  if (auto Prev = CheckCodeBufferUpdate()) {
++    // Same steps as AllocateCodeBufferInSharedCache: the call-ret stack holds host return addresses into Prev, and the
++    // L1/L2 caches map guest addresses to Prev's code. Prev stays alive until the write lock on its map is released.
++    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    {
++      auto lk = ThreadState->LookupCache->AcquireWriteLock();
++      ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
++    }
++    ObeliskJitAdd(ObeliskStat::Migrations, 1);
++    char Event[64];
++    // Other holders left once this thread lets go: threads still on Prev, or signal frames of this one.
++    snprintf(Event, sizeof(Event), "migrate holders=%ld", static_cast<long>(Prev.use_count()) - 1);
++    ObeliskJitLog(Event, &SharedCodeBuffers, Prev->GetBufferBase(), Prev->TotalAllocationSize(), Prev->AllocatedSpaceUsed());
++  }
+ }
+
++// Obelisk private patch (memory budget), OBELISK_JIT_MIGRATE=1: the dispatcher calls this instead of HandleSyscall. A
++// thread whose blocks stay in its L1/L2 caches never compiles, so without this it kept running the old buffer's code,
++// and kept it alive, as long as it lived (a thread asleep in futex across a buffer replacement, typically).
++void Arm64JITCore::ObeliskSyscallThenMigrate(FEXCore::HLE::SyscallHandler* Handler, FEXCore::Core::CpuStateFrame* Frame) {
++  Handler->HandleSyscall(Frame);
++  // The frame is the one the dispatcher resumes with; the handler may have changed its thread (exec) or not return.
++  auto Thread = Frame->Thread;
++  auto Backend = Thread->CPUBackend.get();
++  if (Backend->IsCodeBufferStale()) {
++    // Shared, like a compilation: a cross-thread invalidation (unique) must not see this thread's map change halfway.
++    auto lk = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
++    Backend->MigrateCodeBuffer();
++  }
++}
++
+ void Arm64JITCore::ClearCache() {
+   // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
+   auto PrevCodeBuffer = CurrentCodeBuffer;

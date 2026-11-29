@@ -1,0 +1,29 @@
+diff --git a/CodeEmitter/CodeEmitter/Buffer.h b/CodeEmitter/CodeEmitter/Buffer.h
+index 602eeb67..d8a3a1be 100644
+--- a/CodeEmitter/CodeEmitter/Buffer.h
++++ b/CodeEmitter/CodeEmitter/Buffer.h
+@@ -1,5 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++
++#if defined(__APPLE__)
++#include <libkern/OSCacheControl.h>
++#endif
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -63,7 +67,14 @@ public:
+   }
+ 
+   static void ClearICache(void* Begin, std::size_t Length) {
++#if defined(__APPLE__)
++    // Sur Apple (macOS et iOS), sys_icache_invalidate est l'API d'invalidation du cache
++    // d'instructions. __builtin___clear_cache y génère un appel à ___clear_cache (compiler-rt),
++    // non résolu lors de l'édition de liens de l'app iOS.
++    sys_icache_invalidate(Begin, Length);
++#else
+     __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
++#endif
+   }
+ 
+   size_t GetCursorOffset() const {

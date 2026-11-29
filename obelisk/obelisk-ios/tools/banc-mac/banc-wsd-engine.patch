@@ -1,0 +1,128 @@
+--- a/App/WsdServer.m
++++ b/App/WsdServer.m
+@@ -441,11 +441,89 @@
+   wsd_compose_quad(enc, t, x, y, w, h, g_w, g_h);
+ }
+ 
++void wsd_ios_type(uint32_t code, int shift, const char *text);
++void wsd_ios_touch(int phase, double x, double y);
+ @interface WsdTicker : NSObject
+ @end
+ @implementation WsdTicker
+ - (void)tick:(id)sender {
++  // 16 nov. (banc) : OBH_WSD_SNAP=dossier écrit toutes les 10 s l'image affichée de la plus grande fenêtre (PPM).
++  static const char *snap; static BOOL snapInit; if (!snapInit) { snap = getenv("OBH_WSD_SNAP"); snapInit = YES; }
++  static uint64_t lastSnap;
++  // Banc : un fichier <OBH_WSD_SNAP>/keys (codes de touche Mac en hexadécimal, un par ligne) est lu puis supprimé ;
++  // les touches partent à 600 ms d'intervalle vers la fenêtre active.
++  static uint64_t lastKeys;
++  if (snap && now_ns() - lastKeys > 200000000ull) {
++    lastKeys = now_ns();
++    char kp[1024]; snprintf(kp, sizeof kp, "%s/keys", snap);
++    FILE *kf = fopen(kp, "r");
++    if (kf) {
++      char line[64]; int i = 0;
++      while (fgets(line, sizeof line, kf)) {
++        double cx, cy;
++        if (sscanf(line, "c %lf %lf", &cx, &cy) == 2) { // clic gauche aux coordonnées du bureau
++          int64_t at = (int64_t)i++ * 600000000ll;
++          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, at), dispatch_get_main_queue(), ^{ wsd_ios_touch(0, cx, cy); });
++          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, at + 150000000ll), dispatch_get_main_queue(), ^{ wsd_ios_touch(2, cx, cy); });
++          continue;
++        }
++        unsigned code = (unsigned)strtoul(line, NULL, 16);
++        if (!code && line[0] != '0') continue;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i++ * 600000000ll), dispatch_get_main_queue(), ^{ wsd_ios_type(code, 0, NULL); });
++      }
++      fclose(kf); unlink(kp);
++    }
++  }
++  if (snap && now_ns() - lastSnap > 3000000000ull) {
++    lastSnap = now_ns();
++    WsdWin *big = nil; WsdBuf *bb = nil;
++    for (WsdWin *w in g_zorder) {
++      for (WsdBuf *c in @[ w.shown ?: (id)NSNull.null, w.oShown ?: (id)NSNull.null ]) {
++        if ((id)c == NSNull.null || !c.cpu) continue;
++        if (!bb || c.width * c.height > bb.width * bb.height) { big = w; bb = c; }
++      }
++    }
++    static int dbg; if (dbg++ < 20) LOG("instantané : %s, fenêtres %lu, tampon %p", snap, (unsigned long)g_zorder.count, (void*)bb.cpu);
++    if (bb) {
++      char path[1024]; snprintf(path, sizeof path, "%s/snap.ppm", snap);
++      FILE *f = fopen(path, "wb");
++      if (!f) LOG("instantané %s : %s", path, strerror(errno));
++      if (f) {
++        fprintf(f, "P6\n%u %u\n255\n", bb.width, bb.height);
++        uint8_t *row = malloc(bb.width * 3);
++        for (uint32_t y = 0; y < bb.height; y++) {
++          const uint8_t *src = bb.cpu + (size_t)y * bb.stride;
++          for (uint32_t x = 0; x < bb.width; x++) { row[3*x] = src[4*x+2]; row[3*x+1] = src[4*x+1]; row[3*x+2] = src[4*x]; }
++          fwrite(row, 1, bb.width * 3, f);
++        }
++        free(row); fclose(f);
++      }
++    }
++  }
+   if (!g_dirty || !g_layer) return;
++  // Banc (16 nov.) : OBH_WSD_NODRAW=1 n'affiche rien ; chaque tampon est déclaré présenté puis rendu tout de suite,
++  // pour mesurer le débit du jeu sans la cadence du CAMetalLayer.
++  static int nodraw = -1; if (nodraw < 0) { const char *e = getenv("OBH_WSD_NODRAW"); nodraw = e && *e == '1'; }
++  if (nodraw) {
++    g_dirty = NO;
++    uint64_t t0 = now_ns();
++    for (WsdWin *w in g_zorder) {
++      WsdBuf *bs[2] = { w.pending, w.oPending };
++      uint64_t ser[2] = { w.pendingSerial, w.oSerial }, cl[2] = { w.pendingClientNs, w.oClientNs }, rx[2] = { w.pendingRx, w.oRx };
++      if (w.pending) { w.shown = w.pending; w.pending = nil; }
++      if (w.oPending) { w.oShown = w.oPending; w.oPending = nil; }
++      for (int k = 0; k < 2; k++) {
++        if (!bs[k]) continue;
++        struct wsd_ev_presented ev = {w.windowId, bs[k].bufferId, ser[k], cl[k], rx[k], t0, t0, w.replaced, 0};
++        w.replaced = 0;
++        send_win(w, WSD_EV_PRESENTED, &ev, sizeof ev);
++        struct wsd_ev_release r = {bs[k].bufferId, 1, ser[k]};
++        send_win(w, WSD_EV_RELEASE, &r, sizeof r);
++        atomic_fetch_add(&g_npresents, 1);
++      }
++    }
++    return;
++  }
+   id<CAMetalDrawable> d = [g_layer nextDrawable];
+   if (!d) return;
+   g_dirty = NO;
+@@ -596,7 +674,13 @@
+   [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+ #else
+   // Banc Mac avec la même composition et le même serveur que l'app.
+-  NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 / 60.0 target:g_ticker selector:@selector(tick:) userInfo:nil repeats:YES];
++  // 16 nov. : OBH_WSD_HZ (banc seulement) compose plus souvent que 60 Hz, sans synchro écran, pour mesurer le débit
++  // du moteur comme Obelisk « Uncapped » (sinon les tampons ne reviennent au jeu qu'à 60 Hz).
++  const char *hzs = getenv("OBH_WSD_HZ");
++  double hz = hzs && atof(hzs) > 0 ? atof(hzs) : 60.0;
++  if (hz > 60.0) g_layer.displaySyncEnabled = NO;
++  LOG("composition à %.0f Hz", hz);
++  NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 / hz target:g_ticker selector:@selector(tick:) userInfo:nil repeats:YES];
+   [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+ #endif
+   LOG("écoute sur %s, bureau %dx%d", sa.sun_path, width, height);
+--- a/App/Engine.cpp
++++ b/App/Engine.cpp
+@@ -825,7 +825,17 @@
+   // Diagnostic : OBH_TRACE_SIGNALS=1 ajoute --trace-signals (fautes JIT et signaux invités dans le journal).
+   if (const char *t = getenv("OBH_TRACE_SIGNALS"); t && *t == '1') ra->args.insert(ra->args.begin() + 1, "--trace-signals");
+   // Diagnostic : OBH_FEX_CONFIG="NOM=VALEUR" ajoute une option FEXCore.
+-  if (const char *c = getenv("OBH_FEX_CONFIG"); c && *c) ra->args.insert(ra->args.begin() + 3, {"--fex-config", c});
++  // 16 nov. : plusieurs options séparées par « ; ».
++  if (const char *c = getenv("OBH_FEX_CONFIG"); c && *c) {
++    std::string all = c;
++    size_t at = 3, pos = 0;
++    while (pos <= all.size()) {
++      size_t end = all.find(';', pos);
++      if (end == std::string::npos) end = all.size();
++      if (end > pos) { ra->args.insert(ra->args.begin() + at, {"--fex-config", all.substr(pos, end - pos)}); at += 2; }
++      pos = end + 1;
++    }
++  }
+   // Diagnostic (banc Mac) : OBH_GUEST_ENV="A=1;B=2" ajoute des variables invitées.
+   if (const char *e = getenv("OBH_GUEST_ENV"); e && *e) {
+     std::string all = e;

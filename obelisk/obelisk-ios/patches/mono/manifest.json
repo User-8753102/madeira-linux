@@ -1,0 +1,83 @@
+{
+  "voile_revision": "9a210e623bc38a67904b36a040304d0ae9ff72f2",
+  "fex_revision": "fa0eef3cb385763d253d92281f3bb0c2056d96eb",
+  "layers": [
+    "j16",
+    "slots/fex",
+    "mono"
+  ],
+  "sha256": {
+    "patches/j16/voile-lkd.patch": "a7c486a16cd40e9c59a64a318d42a838f6cdb7e54af0dfa64618572d15c5c9a9",
+    "patches/j16/voile-lkd-diag.patch": "65e574ba8dbc4dcd88f73bdda55dd28da4ac375f3bdf37da8e13e286ad3dd7be",
+    "patches/j16/fex.patch": "3b4caae20a5d45f837da1484e43f44f349f12b5be888024e0b26beed0d1c3459",
+    "patches/mono/voile-lkd.patch": "d92a02fa7c7119f040c1c7112d5396d6ae529b1830c6e1a56970e6e5812cf8a2",
+    "patches/mono/fex.patch": "ab792158eb97b0c7dae15538fbabe0c70aff9aa7fb6bb7b1f1cf01338ae626fa",
+    "patches/mono/fex-garde-domaine.patch": "c92533757fdc11f91398b5b00c202c73920bd8895cdf8047e2cf7435681b1815",
+    "slots/fex/fex-tranches.patch": "ef21aa2f1b8aad28cf872799204fdf9be319b9e02155e71e4c83d0b1d520ed97"
+  },
+  "test_binaries_sha256": {
+    "on/host/fexdarwin-run": "5f06a85a3eab1c20e9cbcdb6fb65c98b8ab3c77ea0d92a10f3acf79ae805e10c",
+    "off/host/fexdarwin-run": "e0234a7b95e56b701d08e15b14d339ddc25940fdcc79afb32f744cfabc4034c3",
+    "bin/fork-exec": "f956d8a53cabdd999530994812597f95d3b4b8170f78e42690b13eb687360933",
+    "bin/truncated-elf": "91f0252ff321f36587e90c51f668bc96fccf52503462192e4135f15acb33c1d1",
+    "bin/concurrency": "95d2f31cf654f1e5a715a6adced4e9adf05f0e3e182f120e8189309ec28ecb82",
+    "j16-bin/probe": "a26dd5c57ef5a5fe04694e1d02b8184338fb3c3117b33805bfecec21b3ee3445"
+  },
+  "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)\nTarget: arm64-apple-darwin27.2.0\nThread model: posix\nInstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin\n",
+  "host": "macOS-27.2-arm64-arm-64bit",
+  "build": "Release; LTO/assertions/FEX allocators OFF; audit OFF; isolated ON and OFF builds with tools/mono/build-engine.sh",
+  "qualification": "macOS: 10/10 processus et 9/9 concurrence ON; résultats OFF identiques au moteur OFF de référence pour ces suites mono; garde, 176/176 sondes J1.6 et 145/145 oracle dans les deux modes; banc autonome de tranches exécuté deux fois",
+  "obelisk_main": "f55804764bc6cd8417c9a3e5c0ff70dd0b20cb4a",
+  "obelisk_tranches": "400d319",
+  "convergence_tranches_macos": {
+    "captures": "docs/phase2/resultats/mono/convergence-tranches-macos",
+    "modes": {
+      "ON": {
+        "sondes_j16": 176,
+        "oracle_archive": 145,
+        "moteur_sha256": "b852b223fc7d53cf144fe6a0b2a8a16fc76eeb811825e5f3b261b2c347163cee"
+      },
+      "OFF": {
+        "sondes_j16": 176,
+        "oracle_archive": 145,
+        "moteur_sha256": "e0234a7b95e56b701d08e15b14d339ddc25940fdcc79afb32f744cfabc4034c3"
+      }
+    }
+  },
+  "validation_tranches_main_macos": {
+    "captures": "docs/phase2/resultats/mono/tranches-main-macos",
+    "oracle": {
+      "path": "docs/phase1/resultats/j16/native-oracle-r2.json",
+      "sha256": "90717ae5a73fed188dc13549f1a87d872f15b918669ca18062d738de36f49aa7"
+    },
+    "off_reference_sha256": "e0234a7b95e56b701d08e15b14d339ddc25940fdcc79afb32f744cfabc4034c3",
+    "modes": {
+      "ON": {
+        "sondes_j16": 176,
+        "oracle_archive": 145,
+        "moteur_sha256": "5f06a85a3eab1c20e9cbcdb6fb65c98b8ab3c77ea0d92a10f3acf79ae805e10c",
+        "codes_sortie": {
+          "unbound": 0,
+          "processus": 0,
+          "concurrence": 0,
+          "j16": 0,
+          "tranches": 0,
+          "oracle_archive": 0
+        }
+      },
+      "OFF": {
+        "sondes_j16": 176,
+        "oracle_archive": 145,
+        "moteur_sha256": "e0234a7b95e56b701d08e15b14d339ddc25940fdcc79afb32f744cfabc4034c3",
+        "codes_sortie": {
+          "unbound": 0,
+          "processus": 1,
+          "concurrence": 1,
+          "j16": 0,
+          "tranches": 0,
+          "oracle_archive": 0
+        }
+      }
+    }
+  }
+}

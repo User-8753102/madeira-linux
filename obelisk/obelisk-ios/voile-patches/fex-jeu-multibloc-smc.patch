@@ -1,0 +1,71 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -551,7 +551,22 @@
+ namespace {
+ std::mutex ObhRoleLock;
+ std::map<const void*, bool> ObhIsGame;
++// 16 nov. : OBH_MULTIBLOCK_GAME_ONLY=1 réserve MULTIBLOCK au contexte de RocketLeague.exe (repéré à son premier bloc
++// compilé dans RocketLeague.exe). Les autres processus (wineserver, services, lanceur EAC) restent en blocs simples.
++std::atomic<const void*> ObhGameCtx {nullptr};
++// 16 nov. : OBH_SMC_GAME_NONE=1 retire la vérification du code auto-modifié (SMCChecks=full, forcé en mono-processus)
++// pour le seul contexte de RocketLeague.exe. Banc Mac : menu 162 → 575 images/s, Free Play ~250. Les autres processus
++// gardent full. Les invalidations sur munmap/mprotect restent. Voir l'ADR « vérification SMC réservée ».
++extern "C" bool obh_ctx_smc_none(const void* Context) {
++  static const bool On = [] { const char* E = getenv("OBH_SMC_GAME_NONE"); return E && *E == '1'; }();
++  return On && ObhGameCtx.load(std::memory_order_acquire) == Context;
++}
++extern "C" bool obh_ctx_multiblock(const void* Context, bool Configured) {
++  if (!Configured) return false;
++  static const bool GameOnly = [] { const char* E = getenv("OBH_MULTIBLOCK_GAME_ONLY"); return E && *E == '1'; }();
++  return !GameOnly || ObhGameCtx.load(std::memory_order_acquire) == Context;
+ }
++}
+ // Recensement de l'arène (15 nov., OBH_ARENA_CENSUS=1) : nom de processus invité par contexte, et nom du contexte
+ // qui demande la génération en cours (lu par l'allocateur de l'arène dans Engine.cpp, sur le même thread).
+ std::map<const void*, std::string> ObhCtxName;
+@@ -567,6 +582,7 @@
+   // comm Linux tronqué à 15 caractères : « RocketLeague.ex ».
+   const bool Game = strcasecmp(Name, "RocketLeague.exe") == 0 || (strlen(Name) == 15 && strncasecmp(Name, "RocketLeague.exe", 15) == 0);
+   if (!Game) return;
++  ObhGameCtx.store(Context, std::memory_order_release);
+   std::lock_guard<std::mutex> Lock(ObhRoleLock);
+   if (!ObhIsGame[Context]) {
+     ObhIsGame[Context] = true;
+@@ -631,6 +647,7 @@
+   FEXCORE_PROFILE_SCOPED("GenerateIR");
+ 
+   Thread->OpDispatcher->ResetWorkingList();
++  Thread->OpDispatcher->SetMultiblock(obh_ctx_multiblock(static_cast<FEXCore::Context::Context*>(this), Config.Multiblock));
+ 
+   uint64_t TotalInstructions {0};
+   uint64_t TotalInstructionsLength {0};
+@@ -660,6 +677,7 @@
+ 
+     // Pages whose writes the frontend does not track (SyscallHandler::NeedsCodeValidation): their instructions are
+     // checked before they run, as with SMCChecks=full.
++    const bool SmcNone = obh_ctx_smc_none(static_cast<FEXCore::Context::Context*>(this));
+     fextl::vector<uint64_t> ValidatedPages;
+     if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+       for (auto CodePage : BlockInfo->CodePages) {
+@@ -760,7 +778,7 @@
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+-        const bool ValidateInst = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection ||
++        const bool ValidateInst = (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL && !SmcNone) || Block.ForceFullSMCDetection ||
+                                   std::any_of(ValidatedPages.begin(), ValidatedPages.end(), [&](uint64_t Page) {
+                                     return InstAddress < Page + FEXCore::Utils::FEX_PAGE_SIZE && InstAddress + DecodedInfo->InstSize > Page;
+                                   });
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1148,8 +1148,9 @@
+   return DecodedBlockStatus::SUCCESS;
+ }
+ 
++extern "C" bool obh_ctx_multiblock(const void* Context, bool Configured);
+ void Decoder::BranchTargetInMultiblockRange() {
+-  if (!CTX->Config.Multiblock) {
++  if (!obh_ctx_multiblock(static_cast<FEXCore::Context::Context*>(CTX), CTX->Config.Multiblock)) {
+     return;
+   }
+ 

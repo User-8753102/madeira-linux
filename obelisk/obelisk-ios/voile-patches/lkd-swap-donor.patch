@@ -1,0 +1,211 @@
+diff --git a/lkd/src/mm/window.c b/lkd/src/mm/window.c
+index 0833efa..9211e87 100644
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -18,6 +18,8 @@
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <pthread.h>
++#include <stdio.h>
++#include <string.h>
+ #include <sys/stat.h>
+ #include "guest_slots.h"
+ #endif
+@@ -40,6 +42,46 @@ static struct {
+     int disabled;
+ } slot_swap = { .lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1 };
+ 
++/* Madeira (28 Nov 2026): donated memory as the swap tier's first stage, before the file.
++ * LKD_SWAP_DONOR=<hex base>:<hex size> names a read-write range of this process whose pages
++ * belong to memory entries another process created and gave up (Madeira's MadeiraMemoryHost
++ * extension): iOS bills them to no process's footprint, and they work at RAM speed. A swap
++ * candidate takes donor pages first, shared into the guest range with mach_vm_remap; a page
++ * goes back to the pool, zeroed, when its range is dropped. Under slot_swap.lock. */
++static struct {
++    uint8_t *base;
++    uint64_t pages, free_count, used, peak;
++    uint32_t *free; /* stack of free donor page indices */
++    uint32_t *of;   /* per reserve page: donor page index + 1, or 0 */
++    int empty_logged;
++} slot_donor;
++
++static void slot_donor_init(uint64_t pool_size)
++{
++    const char *value = getenv("LKD_SWAP_DONOR");
++    unsigned long long base = 0, size = 0;
++    if (!value || sscanf(value, "%llx:%llx", &base, &size) != 2 || !base || size < mm_hps ||
++        (base & (mm_hps - 1)) || size / mm_hps > UINT32_MAX - 1) {
++        if (value) lkd_log("mm: slots: donor pool ignored: bad LKD_SWAP_DONOR");
++        return;
++    }
++    uint64_t pages = size / mm_hps;
++    uint32_t *free_pages = malloc(pages * sizeof *free_pages);
++    uint32_t *of = calloc(pool_size / mm_hps, sizeof *of);
++    if (!free_pages || !of) {
++        free(free_pages);
++        free(of);
++        lkd_log("mm: slots: donor pool ignored: cannot allocate its tables");
++        return;
++    }
++    for (uint64_t i = 0; i < pages; ++i) free_pages[i] = (uint32_t)(pages - 1 - i); /* pops 0, 1, 2, ... */
++    slot_donor.base = (uint8_t *)(uintptr_t)base;
++    slot_donor.pages = slot_donor.free_count = pages;
++    slot_donor.free = free_pages;
++    slot_donor.of = of;
++    lkd_log("mm: slots: donor pool active: %llu MiB", (unsigned long long)((pages * mm_hps) >> 20));
++}
++
+ static uint64_t swap_mib(const char *name, uint64_t fallback)
+ {
+     const char *value = getenv(name);
+@@ -52,8 +94,11 @@ static uint64_t swap_mib(const char *name, uint64_t fallback)
+ static void slot_swap_init(void)
+ {
+     uint64_t limit = swap_mib("LKD_SWAP_MB", 0);
+-    if (!limit) return;
+     uint64_t size = gs_pool_slots(slot_pool) << gs_pool_shift(slot_pool);
++    slot_donor_init(size);
++    /* With a donor pool and no swap size, the file stays empty (limit 0): the tier's bookkeeping
++     * (bitmap, RAM budget) is shared, and nothing is written to storage. */
++    if (!limit && !slot_donor.pages) return;
+     const char *tmp = getenv("TMPDIR");
+     if (!tmp || !*tmp) tmp = "/tmp";
+     char name[PATH_MAX];
+@@ -157,8 +202,21 @@ static void swap_drop_range(uint64_t host, uint64_t len, int remove_mapping)
+         n = swap_run(offset + p, len - p, marked);
+         if (!marked) continue;
+         if (remove_mapping && empty_range(host + p, n) != 0) abort();
+-        swap_punch(offset + p, n);
++        uint64_t donated = 0;
++        if (slot_donor.of) {
++            for (uint64_t page = (offset + p) / mm_hps, end = (offset + p + n) / mm_hps; page < end; ++page) {
++                uint32_t index = slot_donor.of[page];
++                if (!index) continue;
++                slot_donor.of[page] = 0;
++                memset(slot_donor.base + (uint64_t)(index - 1) * mm_hps, 0, mm_hps);
++                slot_donor.free[slot_donor.free_count++] = index - 1;
++                donated += mm_hps;
++            }
++            slot_donor.used -= donated;
++        }
++        if (donated < n) swap_punch(offset + p, n);
+         swap_mark(offset + p, n, 0);
++        slot_swap.used += donated; /* donor pages were never counted against the file */
+     }
+     /* APFS may reserve blocks just beyond the pages written, including slot gaps.
+      * Reclaim those extents too when no domain uses the backing. */
+@@ -169,11 +227,56 @@ static void swap_drop_range(uint64_t host, uint64_t len, int remove_mapping)
+ static void swap_drop(uint64_t host, uint64_t len) { swap_drop_range(host, len, 0); }
+ 
+ /* Map a prefix of a fresh range. A full budget or an mmap failure falls back to anonymous. */
++/* Lock held. Shares free donor pages into a prefix of [host, host+len). */
++static uint64_t donor_map(uint64_t host, uint64_t len, int prot)
++{
++    uint64_t n = 0;
++    while (n < len && slot_donor.free_count) {
++        uint32_t first = slot_donor.free[--slot_donor.free_count];
++        uint64_t run = 1;
++        while ((run + 1) * mm_hps <= len - n && slot_donor.free_count &&
++               slot_donor.free[slot_donor.free_count - 1] == first + run) {
++            --slot_donor.free_count;
++            ++run;
++        }
++        mach_vm_address_t target = host + n;
++        vm_prot_t cur, max;
++        if (mach_vm_remap(mach_task_self(), &target, run * mm_hps, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                          mach_task_self(), (mach_vm_address_t)(uintptr_t)(slot_donor.base + (uint64_t)first * mm_hps),
++                          FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS ||
++            mprotect((void *)(uintptr_t)(host + n), run * mm_hps, prot) != 0) {
++            for (uint64_t k = run; k-- > 0;) slot_donor.free[slot_donor.free_count++] = first + (uint32_t)k;
++            if (target == host + n) empty_range(host + n, run * mm_hps);
++            lkd_log("mm: slots: donor pool: remap failed, falling back");
++            break;
++        }
++        uint64_t page = swap_offset(host + n) / mm_hps;
++        for (uint64_t k = 0; k < run; ++k) {
++            slot_donor.of[page + k] = first + (uint32_t)k + 1;
++            slot_swap.bits[(page + k) / 8] |= 1u << ((page + k) % 8);
++        }
++        n += run * mm_hps;
++        slot_donor.used += run * mm_hps;
++    }
++    if (slot_donor.used > slot_donor.peak) slot_donor.peak = slot_donor.used;
++    if (n < len && !slot_donor.free_count && !slot_donor.empty_logged) {
++        slot_donor.empty_logged = 1;
++        lkd_log("mm: slots: donor pool full (%llu MiB): the rest goes to the swap file or RAM",
++                (unsigned long long)((slot_donor.pages * mm_hps) >> 20));
++    }
++    return n;
++}
++
+ static uint64_t swap_map(uint64_t host, uint64_t len, int prot)
+ {
+     if (slot_swap.fd < 0) return 0;
+-    uint64_t offset = swap_offset(host);
+     pthread_mutex_lock(&slot_swap.lock);
++    uint64_t donated = slot_swap.disabled || !slot_donor.pages ? 0 : donor_map(host, len, prot);
++    if (donated) {
++        pthread_mutex_unlock(&slot_swap.lock);
++        return donated;
++    }
++    uint64_t offset = swap_offset(host);
+     uint64_t avail = slot_swap.limit - slot_swap.used;
+     uint64_t n = len < avail ? len : avail;
+     if (slot_swap.disabled || !n ||
+@@ -221,7 +324,13 @@ static int swap_copy(uint64_t dst, uint64_t src, uint64_t len, int prot, int fil
+         munmap(input, len);
+         return err;
+     }
+-    memcpy((void *)(uintptr_t)dst, input, len);
++    uint64_t first = swap_offset(src) / mm_hps;
++    for (uint64_t o = 0; o < len; o += mm_hps) {
++        uint32_t index = slot_donor.of ? slot_donor.of[first + o / mm_hps] : 0;
++        const void *from = index ? (const void *)(slot_donor.base + (uint64_t)(index - 1) * mm_hps)
++                                 : (const void *)((const uint8_t *)input + o);
++        memcpy((void *)(uintptr_t)(dst + o), from, mm_hps);
++    }
+     munmap(input, len);
+     if (dst == src) swap_drop(dst, len);
+     return mprotect((void *)(uintptr_t)dst, len, prot) < 0 ? (int)LKD_HOST_ERR() : 0;
+@@ -256,6 +365,16 @@ int mm_swap_stat(uint64_t *disk)
+     return 0;
+ }
+ 
++/* Bytes of the donor pool in use now and at most, for the engine's periodic report. */
++void lkd_swap_donor_stat(uint64_t *used, uint64_t *peak, uint64_t *total)
++{
++    pthread_mutex_lock(&slot_swap.lock);
++    *used = slot_donor.used;
++    *peak = slot_donor.peak;
++    *total = slot_donor.pages * mm_hps;
++    pthread_mutex_unlock(&slot_swap.lock);
++}
++
+ static struct mm_window first_window;
+ static _Thread_local struct mm_window *selected_window;
+ struct mm_window *mm_mono_window(void) { return selected_window ? selected_window : &first_window; }
+diff --git a/lkd/tests/test_mm_slots.c b/lkd/tests/test_mm_slots.c
+index f5086e4..60730fe 100644
+--- a/lkd/tests/test_mm_slots.c
++++ b/lkd/tests/test_mm_slots.c
+@@ -269,6 +269,20 @@ LT_TEST(fork_large_process)
+ 
+ #define SWAP_BIG (64ull << 20)
+ 
++/* Madeira donor pool (window.c): LKD_TEST_DONOR_MB=<n> gives the tier n MiB of this process's
++ * memory as donated pages before the pool is created, so file_swap runs on donor + file. */
++__attribute__((constructor)) static void donor_arena(void)
++{
++    const char *mb = getenv("LKD_TEST_DONOR_MB");
++    if (!mb || !*mb) return;
++    size_t size = (size_t)strtoull(mb, NULL, 10) << 20;
++    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (p == MAP_FAILED) return;
++    char value[64];
++    snprintf(value, sizeof value, "%llx:%llx", (unsigned long long)(uintptr_t)p, (unsigned long long)size);
++    setenv("LKD_SWAP_DONOR", value, 1);
++}
++
+ static void swap_check_bytes(uint64_t g, uint8_t byte)
+ {
+     uint8_t expected[65536], actual[65536];

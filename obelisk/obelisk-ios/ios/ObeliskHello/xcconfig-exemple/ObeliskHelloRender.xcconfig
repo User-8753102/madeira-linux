@@ -1,0 +1,2 @@
+#include "ObeliskHello.xcconfig"
+OTHER_LDFLAGS = $(inherited) -framework Metal -framework Foundation "/path/to/obh-rendu-build/neptune-ios/vtest/virgl_test_server.p/meson-generated_.._.._src_gallium_u_format_table.c.o" "/path/to/obh-rendu-build/neptune-ios/vtest/libvtest.a" "/path/to/obh-rendu-build/neptune-ios/src/libvirglrenderer.a" "/path/to/obh-rendu-build/neptune-ios/src/libvirgl.a" "/path/to/obh-rendu-build/neptune-ios/src/gallium/libgallium.a" "/path/to/obh-rendu-build/neptune-ios/src/mesa/libmesa.a" "/path/to/obh-rendu-build/prefix-ios/lib/libepoxy.a"

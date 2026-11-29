@@ -1,0 +1,261 @@
+diff -ruN a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp	2026-11-07 14:20:59
++++ b/FEXCore/Source/Interface/Core/Core.cpp	2026-11-07 14:20:59
+@@ -9,6 +9,7 @@
+ */
+ 
+ #include <cstdint>
++#include <ctime>
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+ #endif
+@@ -992,6 +993,14 @@
+   FEXCORE_PROFILE_SCOPED("CompileBlock");
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
+ 
++  CPU::ObeliskJitAdd(CPU::ObeliskStat::Calls, 1);
++  // Obelisk private patch (memory budget), see CPU::ObeliskJitPurgeEnabled. Before the shared lock of
++  // CodeInvalidationMutex: the invalidation takes it uniquely. The block compiled below goes into the new buffer.
++  if (CPU::ObeliskJitPurgeEnabled() && StalePurgePending.exchange(false, std::memory_order_acq_rel)) {
++    CPU::ObeliskJitLog("purge", static_cast<CPU::SharedCodeBufferManager*>(this), nullptr, 0, 0);
++    SyscallHandler->InvalidateGuestCodeRange(Thread, 0, uint64_t {1} << 47);
++  }
++
+   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
+   PostCompileGuard PostCompile {SyscallHandler};
+ 
+@@ -1049,6 +1058,10 @@
+       }
+     }
+   }
++  CPU::ObeliskJitAdd(CPU::ObeliskStat::Misses, 1);
++  if (MaxInst == 1) {
++    CPU::ObeliskJitAdd(CPU::ObeliskStat::SingleInst, 1);
++  }
+   // Invalidations asked for from here on may have changed the bytes this compilation decodes.
+   const uint64_t InvalidationsBefore = CodeInvalidations.Requests.load(std::memory_order_acquire);
+ 
+@@ -1262,6 +1275,8 @@
+ 
+ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
+   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
++  CPU::ObeliskJitAdd(CPU::ObeliskStat::Invalidations, 1);
++  CPU::ObeliskJitAdd(CPU::ObeliskStat::InvalidatedBytes, Length);
+   CodeInvalidations.Note(Start, Length);
+ 
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+diff -ruN a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp	2026-11-07 13:56:59
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp	2026-11-07 14:20:59
+@@ -887,6 +887,8 @@
+     AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size);
+ 
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
++      ObeliskJitLog("full", &SharedCodeBuffers, CurrentCodeBuffer->GetBufferBase(), CurrentCodeBuffer->TotalAllocationSize(),
++                    CurrentCodeBuffer->AllocatedSpaceUsed());
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
+       CTX->ClearCodeCache(ThreadState);
+@@ -894,6 +896,8 @@
+     }
+   }
+ 
++  ObeliskJitAdd(ObeliskStat::CodeAllocations, 1);
++  ObeliskJitAdd(ObeliskStat::CodeBytes, Size);
+   return AllocatedInfo;
+ }
+ 
+diff -ruN a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp	2026-11-07 13:56:59
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp	2026-11-07 14:20:59
+@@ -7,6 +7,13 @@
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ 
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <fcntl.h>
++#include <unistd.h>
++
+ #if !defined(_WIN32) && !defined(__APPLE__)
+ #include <FEXCore/Utils/PrctlUtils.h>
+ #endif
+@@ -19,6 +26,92 @@
+ // through the zones of CodeBuffer.
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 512;
+ 
++// Obelisk private patch (memory budget): OBELISK_JIT_MAX_MB lowers the largest shared code buffer of a context, a power
++// of two from 16 to 512 so that zones stay whole. OBELISK_JIT_FIXED=1 starts every context at that size, like the single
++// preallocated cache of ADR-0003, instead of growing 16, 32, 64... OBELISK_JIT_LOG names a file that gets one line per
++// buffer allocated, freed or found full. Without these variables the behavior is unchanged.
++static size_t EnvCodeSize(const char* Name, size_t Default) {
++  const char* Value = getenv(Name);
++  if (!Value || !*Value) {
++    return Default;
++  }
++  char* End {};
++  const unsigned long long MiB = strtoull(Value, &End, 10);
++  if (*End || MiB < 16 || MiB > 512 || (MiB & (MiB - 1))) {
++    return Default;
++  }
++  return static_cast<size_t>(MiB) << 20;
++}
++
++static size_t MaxCodeSize() {
++  static const size_t Size = EnvCodeSize("OBELISK_JIT_MAX_MB", MAX_CODE_SIZE);
++  return Size;
++}
++
++static size_t InitialCodeSize() {
++  static const size_t Size = [] {
++    const char* Fixed = getenv("OBELISK_JIT_FIXED");
++    return Fixed && Fixed[0] == '1' ? MaxCodeSize() : std::min(INITIAL_CODE_SIZE, MaxCodeSize());
++  }();
++  return Size;
++}
++
++bool ObeliskJitPurgeEnabled() {
++  static const bool Enabled = [] {
++    const char* Value = getenv("OBELISK_JIT_PURGE");
++    return Value && Value[0] == '1';
++  }();
++  return Enabled;
++}
++
++void ObeliskJitAdd(ObeliskStat Stat, uint64_t Value) {
++  static std::atomic<uint64_t> Counters[static_cast<size_t>(ObeliskStat::Count)] {};
++  static std::atomic<uint64_t> Next {0};
++  static const bool Enabled = [] {
++    const char* Path = getenv("OBELISK_JIT_LOG");
++    return Path && *Path;
++  }();
++  if (!Enabled) {
++    return;
++  }
++  Counters[static_cast<size_t>(Stat)].fetch_add(Value, std::memory_order_relaxed);
++  timespec Now {};
++  clock_gettime(CLOCK_MONOTONIC, &Now);
++  uint64_t Expected = Next.load(std::memory_order_relaxed);
++  if (static_cast<uint64_t>(Now.tv_sec) >= Expected && Next.compare_exchange_strong(Expected, Now.tv_sec + 5)) {
++    uint64_t V[static_cast<size_t>(ObeliskStat::Count)];
++    for (size_t i = 0; i < std::size(V); i++) {
++      V[i] = Counters[i].exchange(0, std::memory_order_relaxed);
++    }
++    char Event[160];
++    snprintf(Event, sizeof(Event), "stats calls=%llu misses=%llu single=%llu allocs=%llu bytes=%llu inval=%llu inval_bytes=%llu",
++             (unsigned long long)V[0], (unsigned long long)V[1], (unsigned long long)V[2], (unsigned long long)V[3],
++             (unsigned long long)V[4], (unsigned long long)V[5], (unsigned long long)V[6]);
++    ObeliskJitLog(Event, nullptr, nullptr, 0, 0);
++  }
++}
++
++static std::atomic<int64_t> LiveBuffers {0}, LiveBytes {0};
++
++void ObeliskJitLog(const char* Event, const void* Owner, const void* Buffer, size_t Size, size_t Used) {
++  static const int FD = [] {
++    const char* Path = getenv("OBELISK_JIT_LOG");
++    return Path && *Path ? open(Path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
++  }();
++  if (FD < 0) {
++    return;
++  }
++  timespec Now {};
++  clock_gettime(CLOCK_REALTIME, &Now);
++  char Line[384];
++  const int N = snprintf(Line, sizeof(Line), "%lld.%03ld %s owner=%p buf=%p size=%zu used=%zu live=%lld live_bytes=%lld\n",
++                         static_cast<long long>(Now.tv_sec), Now.tv_nsec / 1000000, Event, Owner, Buffer, Size, Used,
++                         static_cast<long long>(LiveBuffers.load()), static_cast<long long>(LiveBytes.load()));
++  if (N > 0) {
++    (void)!write(FD, Line, std::min<size_t>(N, sizeof(Line) - 1));
++  }
++}
++
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+@@ -57,6 +150,9 @@
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
++  LiveBuffers.fetch_sub(1);
++  LiveBytes.fetch_sub(static_cast<int64_t>(AllocatedSize));
++  ObeliskJitLog("free", nullptr, Ptr, AllocatedSize, AllocatedSpaceUsed());
+   if (PatchRegionSize()) {
+     for (size_t Zone = 0; Zone < NumZones(); Zone++) {
+       PatchRegion.Freed(reinterpret_cast<uint64_t>(ZoneCodeEnd(Zone)));
+@@ -99,7 +195,13 @@
+   }
+ #endif
+ 
++  if (Latest) {
++    StalePurgePending.store(true, std::memory_order_release);
++  }
+   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
++  LiveBuffers.fetch_add(1);
++  LiveBytes.fetch_add(static_cast<int64_t>(Size));
++  ObeliskJitLog("alloc", this, Buffer->GetBufferBase(), Size, 0);
+ 
+   Latest = Buffer;
+ 
+@@ -110,7 +212,7 @@
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+   if (!Latest) {
+-    AllocateNew(INITIAL_CODE_SIZE);
++    AllocateNew(InitialCodeSize());
+   }
+   return Latest;
+ }
+@@ -122,11 +224,11 @@
+   }
+ 
+   auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
++  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize());
+   return AllocateNew(NewCodeBufferSize);
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
+-  return AllocateNew(MAX_CODE_SIZE);
++  return AllocateNew(MaxCodeSize());
+ }
+ } // namespace FEXCore::CPU
+diff -ruN a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h	2026-11-07 13:56:59
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h	2026-11-07 14:20:59
+@@ -13,6 +13,7 @@
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ 
+@@ -21,6 +22,15 @@
+ }
+ 
+ namespace FEXCore::CPU {
++// Obelisk private patch (memory budget): one line in the OBELISK_JIT_LOG file, see SharedCodeBufferManager.cpp.
++void ObeliskJitLog(const char* Event, const void* Owner, const void* Buffer, size_t Size, size_t Used);
++// OBELISK_JIT_PURGE=1: after a context replaces its code buffer, its next block compilation drops every translation of
++// the context, so that each thread misses, compiles into the new buffer and releases the old one (ContextImpl::CompileBlock).
++bool ObeliskJitPurgeEnabled();
++// With OBELISK_JIT_LOG, counters written as one "stats" line every 5 s for the whole process, then reset.
++enum class ObeliskStat { Calls, Misses, SingleInst, CodeAllocations, CodeBytes, Invalidations, InvalidatedBytes, Count };
++void ObeliskJitAdd(ObeliskStat Stat, uint64_t Value);
++
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+ 
+@@ -162,6 +172,9 @@
+   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
+ 
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
++
++  // Set when a buffer replaces a previous one; taken by the next compilation when OBELISK_JIT_PURGE=1.
++  std::atomic<bool> StalePurgePending {false};
+ 
+ private:
+   fextl::shared_ptr<CodeBuffer> Latest;

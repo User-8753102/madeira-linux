@@ -1,0 +1,29 @@
+name: FexHello
+options:
+  deploymentTarget:
+    iOS: "17.4"
+targets:
+  FexHello:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: build/FexHello.xcconfig
+      Release: build/FexHello.xcconfig
+    sources:
+      - App
+      - path: build/hello.elf
+        buildPhase: resources
+      - ../JitProbe/Sources/jit_helpers.c
+      - ../JitProbe/Sources/jit_helpers.h
+    settings:
+      base:
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        GCC_ENABLE_CPP_EXCEPTIONS: NO
+        GCC_PREPROCESSOR_DEFINITIONS: NDEBUG=1
+        SUPPORTED_PLATFORMS: iphoneos
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.fexhello
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
+        CODE_SIGN_ENTITLEMENTS: ../JitProbe/Sources/JitProbe.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES

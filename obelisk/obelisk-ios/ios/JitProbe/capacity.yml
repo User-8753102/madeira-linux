@@ -1,0 +1,21 @@
+name: JitProbeCapacity
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  JitProbeCapacity:
+    type: application
+    platform: iOS
+    sources:
+      - Capacity
+      - Sources/jit_helpers.c
+      - Sources/jit_helpers.h
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.obelisk.jitprobe.capacity
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Capacity/CapacityBridge.h
+        CODE_SIGN_ENTITLEMENTS: Sources/JitProbe.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: JitProbe Capacité
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES

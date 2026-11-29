@@ -1,0 +1,245 @@
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index c354db3..3e71dfd 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -21,6 +21,7 @@
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_dynamic.hpp"
+ #include "dxmt_format.hpp"
++#include "obelisk_memory.hpp"
+ #include "d3d11_resource.hpp"
+
+ namespace dxmt {
+@@ -43,6 +44,17 @@ private:
+
+   Rc<DynamicBuffer> dynamic_;
+
++  ObeliskMemoryKind memoryKind() const {
++    const UINT bind = desc.BindFlags;
++    if (bind & D3D11_BIND_VERTEX_BUFFER)
++      return ObeliskMemoryKind::Vertex;
++    if (bind & D3D11_BIND_INDEX_BUFFER)
++      return ObeliskMemoryKind::Index;
++    if (bind & D3D11_BIND_CONSTANT_BUFFER)
++      return ObeliskMemoryKind::Constant;
++    return ObeliskMemoryKind::OtherBuffer;
++  }
++
+   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
+
+   class TBufferSRV : public SRVBase {
+@@ -116,6 +128,13 @@ public:
+     if (!(desc.BindFlags & kD3D11OutputBindFlags)) {
+       dynamic_ = new DynamicBuffer(buffer_.ptr(), flags);
+     }
++    if (obeliskMemoryLog())
++      obeliskMemoryChange(memoryKind(), desc.ByteWidth);
++  }
++
++  ~D3D11Buffer() {
++    if (obeliskMemoryLog())
++      obeliskMemoryChange(memoryKind(), -int64_t(desc.ByteWidth));
+   }
+
+   HRESULT
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 5c92d92..0038a83 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -2,10 +2,13 @@
+
+ #include "Metal.hpp"
+ #include "log/log.hpp"
++#include "obelisk_memory.hpp"
+ #include "thread.hpp"
+ #include "util_math.hpp"
++#include <cstdlib>
+ #include <mutex>
+ #include <queue>
++#include <type_traits>
+
+ namespace dxmt {
+
+@@ -13,6 +16,20 @@ constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
+ constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
+ constexpr size_t kStagingBlockLifetime = 300;
+
++// Opt-in downstream experiment. Free only after the existing GPU coherence check.
++inline size_t
++obeliskStagingLifetime() {
++  static const size_t lifetime = [] {
++    const char *value = std::getenv("OBELISK_DXMT_STAGING_SEQUENCES");
++    if (!value || *value < '0' || *value > '9')
++      return kStagingBlockLifetime;
++    char *end;
++    unsigned long sequences = std::strtoul(value, &end, 10);
++    return *end || sequences > kStagingBlockLifetime ? kStagingBlockLifetime : size_t(sequences);
++  }();
++  return lifetime;
++}
++
+ template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {
+
+ public:
+@@ -44,9 +61,16 @@ private:
+     return {allocation.block, offset};
+   };
+
++  void log_change(size_t size, bool added);
++  void pop_block() {
++    log_change(fifo.front().total_size, false);
++    fifo.pop();
++  }
++
+   std::queue<Allocation> fifo;
+   mutex mutex_;
+   Allocator allocator_;
++  size_t logged_bytes_ = 0;
+ };
+
+ class GpuPrivateBufferBlockAllocator {
+@@ -184,6 +208,19 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate(
+   );
+ };
+
++template <typename Allocator, size_t BlockSize, class mutex>
++void
++RingBumpState<Allocator, BlockSize, mutex>::log_change(size_t size, bool added) {
++  if (!obeliskMemoryLog())
++    return;
++  constexpr const char *kind = std::is_same_v<Allocator, StagingBufferBlockAllocator> ? "staging" :
++      std::is_same_v<Allocator, GpuPrivateBufferBlockAllocator> ? "command_gpu" : "command_cpu";
++  logged_bytes_ = added ? logged_bytes_ + size : logged_bytes_ - size;
++  Logger::info(str::format("obelisk-memory ring=", static_cast<const void *>(this),
++                           " kind=", kind, " bytes=", logged_bytes_,
++                           " blocks=", added ? fifo.size() : fifo.size() - 1));
++}
++
+ template <typename Allocator, size_t BlockSize, class mutex>
+ void
+ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
+@@ -192,12 +229,14 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
+     auto &front = fifo.front();
+     if (front.last_used_seq_id > coherent_id)
+       break;
+-    auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
+-                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
++    const size_t lifetime = std::is_same_v<Allocator, StagingBufferBlockAllocator> ?
++        obeliskStagingLifetime() : kStagingBlockLifetime;
++    auto expired = (coherent_id - front.last_used_seq_id) > lifetime ||
++                   front.inc_time_to_live > lifetime || coherent_id == -1ull;
+     auto adhoc = front.total_size != BlockSize;
+     if (expired || adhoc) {
+       // can be deallocated
+-      fifo.pop();
++      pop_block();
+       continue;
+     }
+     front.inc_time_to_live++;
+@@ -214,7 +253,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+     auto &front = fifo.front();
+     if (front.last_used_seq_id < coherent_id) {
+       if (front.total_size != BlockSize) {
+-        fifo.pop();
++        pop_block();
+         continue;
+       } else if (front.total_size >= block_size) {
+         front.last_used_seq_id = seq_id;
+@@ -235,6 +274,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
+       .inc_time_to_live = 0,
+       .block = allocator_.allocate(block_size),
+   });
++  log_change(block_size, true);
+   return fifo.back();
+ };
+
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 387233b..6383869 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -18,6 +18,7 @@
+
+ #include "dxmt_texture.hpp"
+ #include "dxmt_residency.hpp"
++#include "obelisk_memory.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+ #include <cassert>
+@@ -90,6 +91,7 @@ TextureAllocation::TextureAllocation(
+
+ void
+ TextureAllocation::free(){
++  obeliskMemoryChange(ObeliskMemoryKind::TextureEstimate, -int64_t(obelisk_bytes_));
+ #ifdef __i386__
+   wsi::aligned_free(mappedMemory);
+ #endif
+@@ -200,7 +202,14 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), 0, info, bytes_per_row_, flags);
+   }
+   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+-  return new TextureAllocation(this, std::move(texture), info, flags);
++  auto allocation = new TextureAllocation(this, std::move(texture), info, flags);
++  if (obeliskMemoryLog() && flags.test(TextureAllocationFlag::GpuPrivate) &&
++      !flags.test(TextureAllocationFlag::Shared)) {
++    // Heap size is an estimate for a standalone texture, not a footprint reading.
++    allocation->obelisk_bytes_ = device_.heapTextureSizeAndAlign(info).size;
++    obeliskMemoryChange(ObeliskMemoryKind::TextureEstimate, allocation->obelisk_bytes_);
++  }
++  return allocation;
+ }
+
+ Rc<TextureAllocation>
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index ddb2f79..75648fe 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -170,6 +170,7 @@ private:
+   WMT::Reference<WMT::Buffer> buffer_;
+   uint32_t version_ = 0;
+   Flags<TextureAllocationFlag> flags_;
++  uint64_t obelisk_bytes_ = 0;
+   small_vector<TextureViewRef, 4> cached_view_;
+ };
+
+diff --git a/src/dxmt/obelisk_memory.hpp b/src/dxmt/obelisk_memory.hpp
+new file mode 100644
+index 0000000..fe64cb0
+--- /dev/null
++++ b/src/dxmt/obelisk_memory.hpp
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include "log/log.hpp"
++
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <mutex>
++
++namespace dxmt {
++
++enum class ObeliskMemoryKind { Vertex, Index, Constant, OtherBuffer, TextureEstimate, Count };
++
++inline bool
++obeliskMemoryLog() {
++  static const bool enabled = [] {
++    const char *value = std::getenv("OBELISK_DXMT_MEMORY_LOG");
++    return value && value[0] == '1' && value[1] == '\0';
++  }();
++  return enabled;
++}
++
++inline void
++obeliskMemoryChange(ObeliskMemoryKind kind, int64_t delta) {
++  if (!delta || !obeliskMemoryLog())
++    return;
++  static std::mutex mutex;
++  static std::array<int64_t, size_t(ObeliskMemoryKind::Count)> live{};
++  static constexpr const char *names[] = {"vertex", "index", "constant", "buffer_other", "texture_estimate"};
++  const auto index = size_t(kind);
++  std::lock_guard lock(mutex);
++  live[index] += delta;
++  Logger::info(str::format("obelisk-memory kind=", names[index], " bytes=", live[index]));
++}
++
++} // namespace dxmt

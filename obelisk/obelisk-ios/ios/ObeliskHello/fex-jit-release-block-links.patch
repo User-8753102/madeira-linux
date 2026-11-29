@@ -1,0 +1,25 @@
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -70,6 +70,10 @@
+ }
+
+ CodeBuffer::~CodeBuffer() {
++  // The map lives in the PMR arena. Destroy its entries before unmapping the arena's pages.
++  LookupCache->BlockLinks_pma->delete_object(LookupCache->BlockLinks);
++  LookupCache->BlockLinks_mbr.release();
++
+   if (PatchRegionSize()) {
+     for (size_t Zone = 0; Zone < NumZones(); Zone++) {
+       PatchRegion.Freed(reinterpret_cast<uint64_t>(ZoneCodeEnd(Zone)));
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -111,6 +111,9 @@
+ }
+
+ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
++  BlockLinks_pma->delete_object(BlockLinks);
++  BlockLinks_mbr.release();
++
+   // Allocate a new pointer from the BlockLinks pma again.
+   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list

@@ -1,0 +1,191 @@
+diff --git a/fexdarwin/src/DarwinSignalDelegator.cpp b/fexdarwin/src/DarwinSignalDelegator.cpp
+index 9345aef..1d91dcc 100644
+--- a/fexdarwin/src/DarwinSignalDelegator.cpp
++++ b/fexdarwin/src/DarwinSignalDelegator.cpp
+@@ -641,6 +641,40 @@ bool DarwinSignalDelegator::HandleGuestFault(GuestThread* T, int Sig, siginfo_t*
+   const bool InDispatcher = PC >= Config.DispatcherBegin && PC < Config.DispatcherEnd;
+   GuestFault F {};
+ 
++  if (Sig == SIGTRAP && G->CTX->IsAddressInCodeBuffer(Th, PC)) {
++    const uint32_t Insn = *reinterpret_cast<const uint32_t*>(PC);
++    const uint32_t Imm = (Insn >> 5) & 0xffff;
++    if ((Insn & 0xffe0001f) == 0xd4200000 && (Imm & 0xfe00) == 0x6000) {
++      uint64_t Addr = DarwinCtx::GetReg(Uc, Imm & 31);
++      F.Signal = Linux::L_SIGSEGV;
++      if ((Imm & 0x180) == 0x180) {
++        // Segment selector past the descriptor table: #GP(selector), as on x86-64 Linux
++        // (SIGSEGV, SI_KERNEL, trap 13). The error code is selector & 0xfffc. The register
++        // holds the full selector (RaiseGPSelector) or the table offset, selector & 0xfff8
++        // (CheckDescriptorOffset, where the TI bit is no longer known).
++        F.SiCode = 0x80; // SI_KERNEL
++        F.Addr = 0;
++        F.TrapNo = 13;
++        F.Err = Addr & 0xfffc;
++        return DeliverGuestSignal(T, Uc, F, false);
++      }
++      if (Imm & 0x40) Addr -= FEXCore::GuestBase;
++      // Noncanonical linear addresses raise #GP; canonical out-of-window
++      // addresses raise #PF. Keep the original guest address for the latter.
++      const bool Canonical = (Addr >> 47) == 0 || (Addr >> 47) == 0x1ffff;
++      F.SiCode = Canonical ? Linux::SEGV_MAPERR_ : 0x80; // SI_KERNEL
++      F.Addr = Canonical ? Addr : 0;
++      const bool StackFault = !Canonical && (Imm & 0x100);
++      if (StackFault) F.Signal = Linux::L_SIGBUS;
++      F.TrapNo = Canonical ? Linux::TRAP_PF : (StackFault ? 12 : 13);
++      F.Err = Canonical ? Linux::PF_USER | ((Imm & 0x20) ? Linux::PF_WRITE : 0) : 0;
++      // Linux sanitizes kernel-half faults with PF_PROT without changing si_code.
++      // Verified by the independent x86-64 oracle archived with J1.6.
++      if ((Addr >> 47) == 0x1ffff) F.Err |= Linux::PF_PROT;
++      return DeliverGuestSignal(T, Uc, F, false);
++    }
++  }
++
+   if (InDispatcher && Frame->SynchronousFaultData.FaultToTopAndGeneratedException) {
+     // Break op: FEX stored the reason in the frame and spilled the guest registers before the host exception instruction.
+     const auto& D = Frame->SynchronousFaultData;
+@@ -666,6 +700,9 @@ bool DarwinSignalDelegator::HandleGuestFault(GuestThread* T, int Sig, siginfo_t*
+         F.Err |= Linux::PF_PROT;
+       }
+     }
++    if (D.TrapNo == Linux::TRAP_PF && (Frame->State.rip >> 47) == 0x1ffff) {
++      F.Err |= Linux::PF_PROT;
++    }
+     return DeliverGuestSignal(T, Uc, F, true);
+   }
+ 
+diff --git a/fexdarwin/src/DarwinSyscallHandler.cpp b/fexdarwin/src/DarwinSyscallHandler.cpp
+index 7c23752..ef30706 100644
+--- a/fexdarwin/src/DarwinSyscallHandler.cpp
++++ b/fexdarwin/src/DarwinSyscallHandler.cpp
+@@ -204,6 +204,7 @@ extern "C" int fexdarwin_lkd_guard_aliases(uint64_t gva, const void* alias[4], c
+ 
+ // A guarded host page (LKD mm, mm_page_guarded) is PROT_NONE on the host: reading it opens it for the whole host page.
+ bool DarwinSyscallHandler::CanReadGuestCode(uint64_t Start, uint64_t Length) {
++  if (!FEXCore::GuestRangeValid(Start, Length)) return false;
+   if (!LkdEnabled() || !Length) return true;
+   for (uint64_t P = Start & ~(FEXCore::Utils::FEX_HOST_PAGE_SIZE - 1); P < Start + Length; P += FEXCore::Utils::FEX_HOST_PAGE_SIZE) {
+     const void* Alias[4];
+@@ -317,8 +318,8 @@ int64_t CloneThread(GuestThread* T, const uint64_t A[6]) {
+   C->StartRsp = A[1] ? A[1] : Parent.gregs[X::REG_RSP];
+   C->StartRax = 0;
+   if (Flags & CLONE_SETTLS_) C->StartFsBase = A[4];
+-  if (Flags & CLONE_PARENT_SETTID_) *static_cast<int32_t*>(FEXCore::G2H(A[2])) = C->Tid;
+-  if (Flags & CLONE_CHILD_SETTID_) *static_cast<int32_t*>(FEXCore::G2H(A[3])) = C->Tid;
++  if ((Flags & CLONE_PARENT_SETTID_) && WritableRange(A[2], 4)) *static_cast<int32_t*>(FEXCore::G2H(A[2])) = C->Tid;
++  if ((Flags & CLONE_CHILD_SETTID_) && WritableRange(A[3], 4)) *static_cast<int32_t*>(FEXCore::G2H(A[3])) = C->Tid;
+   if (Flags & CLONE_CHILD_CLEARTID_) C->ClearTidAddr = A[3];
+   pthread_attr_t Attr;
+   pthread_attr_init(&Attr);
+@@ -348,6 +349,10 @@ int64_t Futex(const uint64_t A[6]) {
+   case 0:   // FUTEX_WAIT, relative timeout
+   case 9: { // FUTEX_WAIT_BITSET, absolute timeout
+     if (Cmd == 9 && static_cast<uint32_t>(A[5]) == 0) return NegErr(L_EINVAL);
++    // Linux: unaligned word -> EINVAL; unreadable word or timeout -> EFAULT, never a host access.
++    if (A[0] & 3) return NegErr(L_EINVAL);
++    if (!ReadableRange(A[0], 4)) return NegErr(L_EFAULT);
++    if (A[3] && !ReadableRange(A[3], 16)) return NegErr(L_EFAULT);
+     auto* Addr = static_cast<uint32_t*>(FEXCore::G2H(A[0]));
+     const uint32_t Expected = static_cast<uint32_t>(A[2]);
+     if (__atomic_load_n(Addr, __ATOMIC_SEQ_CST) != Expected) return NegErr(L_EAGAIN);
+@@ -373,6 +378,9 @@ int64_t Futex(const uint64_t A[6]) {
+   }
+   case 1:  // FUTEX_WAKE
+   case 10: // FUTEX_WAKE_BITSET
++    if (A[0] & 3) return NegErr(L_EINVAL);
++    // Outside the guest window the host address would not belong to the guest.
++    if (!FEXCore::GuestRangeValid(A[0], 4)) return NegErr(L_EFAULT);
+     return FutexWake(A[0], static_cast<uint32_t>(A[2]));
+   default: return NegErr(L_ENOSYS);
+   }
+@@ -386,7 +394,8 @@ int64_t Futex(const uint64_t A[6]) {
+     if (!Last) G->Threads.erase(std::find(G->Threads.begin(), G->Threads.end(), T));
+   }
+   if (Last) ExitProcess(Code);
+-  if (T->ClearTidAddr) {
++  // Linux ignores a clear_child_tid address it cannot write.
++  if (T->ClearTidAddr && WritableRange(T->ClearTidAddr, 4)) {
+     __atomic_store_n(static_cast<int32_t*>(FEXCore::G2H(T->ClearTidAddr)), 0, __ATOMIC_SEQ_CST);
+     FutexWake(T->ClearTidAddr, 1);
+   }
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index 02aff28..2c7131c 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -5,6 +5,7 @@
+ #include "Host.h"
+ 
+ #include <FEXCore/Core/X86Enums.h>
++#include <FEXCore/Utils/GuestBase.h>
+ 
+ #include <cstdio>
+ #include <cstdlib>
+@@ -51,6 +52,8 @@ GuestThread* CreateGuestThread(GuestThread* Parent) {
+ 
+   // GDT: the flat 64-bit and 32-bit code segments of Linux. A far transfer to GUEST_USER32_CS runs 32-bit code, as
+   // Windows code does with its own 0x23, which is Linux's too.
++  // The JIT bounds selector offsets by this size before reading the table.
++  static_assert(sizeof(T->Gdt) == FEXCore::GuestDescriptorTableBytes, "descriptor table bound out of date");
+   Frame->State.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_GDT] = &T->Gdt[0];
+   Frame->State.segment_arrays[CPUState::SEGMENT_ARRAY_INDEX_LDT] = &T->Gdt[0];
+   if (Parent) {
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+index 273390c..5adc0c5 100644
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -289,6 +289,7 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
+   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
+   FEXCore::GuestBase = lkd_guest_base;
++  FEXCore::GuestSize = lkd_guest_size;
+   LkdStackTop = Cfg.guest_window_bytes - (64ULL << 20);
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] LKD mode, guest root %s, guest base %#llx\n", Cfg.guest_root, (unsigned long long)lkd_guest_base);
+ 
+diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
+index e835248..ecd3a80 100644
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -35,8 +35,9 @@ extern "C" {
+  * Unit tests that use host memory as guest memory leave it at 0 (guest pointer == host pointer).
+  * Written once before the first guest instruction runs, read-only afterwards. */
+ extern uint64_t lkd_guest_base;
++extern uint64_t lkd_guest_size;
+ 
+-static inline void *lkd_g2h(uint64_t gva) { return (void *)(uintptr_t)(lkd_guest_base + gva); }
++static inline void *lkd_g2h(uint64_t gva) { return (void *)(uintptr_t)(lkd_guest_size && gva >= lkd_guest_size ? 0 : lkd_guest_base + gva); }
+ static inline uint64_t lkd_h2g(const void *hva) { return (uint64_t)(uintptr_t)hva - lkd_guest_base; }
+ 
+ /* Fault-safe copies between guest and kernel memory. ANY thread, takes only a leaf lock briefly
+diff --git a/lkd/src/core/usermem.c b/lkd/src/core/usermem.c
+index 92cd060..43d25fd 100644
+--- a/lkd/src/core/usermem.c
++++ b/lkd/src/core/usermem.c
+@@ -19,6 +19,7 @@
+ #include "mm.h"
+ 
+ uint64_t lkd_guest_base;
++uint64_t lkd_guest_size;
+ 
+ #define LKD_USER_TOP 0x800000000000ull /* guest addresses are 47-bit */
+ 
+@@ -157,7 +158,8 @@ int lkd_usermem_install_handlers(void)
+ 
+ static inline int range_ok(uint64_t gva, size_t n)
+ {
+-    return gva < LKD_USER_TOP && n <= LKD_USER_TOP - gva;
++    uint64_t limit = lkd_guest_size ? lkd_guest_size : LKD_USER_TOP;
++    return gva < limit && n <= limit - gva;
+ }
+ 
+ int lkd_user_read(uint64_t gva, void *dst, size_t n)
+diff --git a/lkd/src/mm/window.c b/lkd/src/mm/window.c
+index 11925e7..e51a4dc 100644
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -91,6 +91,7 @@ int mm_window_reserve(uint64_t want, uint64_t size, int identity)
+     mm_win.size = size;
+     mm_win.identity = identity;
+     lkd_guest_base = identity ? 0 : base;
++    lkd_guest_size = identity ? 0 : size;
+     mm_win.g_lo = identity ? base : 0;
+     mm_win.g_hi = mm_win.g_lo + size;
+     mm_win.min_addr = mm_win.g_lo + 0x10000; /* vm.mmap_min_addr = 65536 (Debian default) */

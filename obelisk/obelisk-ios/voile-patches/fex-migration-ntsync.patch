@@ -1,0 +1,38 @@
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -751,16 +751,30 @@
+     const char* Value = getenv("OBH_JIT_PARK_FUTEX");
+     return Value && strcmp(Value, "1") == 0;
+   }();
++  static const bool ParkNtSync = [] {
++    const char* Value = getenv("OBH_JIT_PARK_NTSYNC");
++    return Value && strcmp(Value, "1") == 0;
++  }();
+   constexpr uint64_t LinuxFutex64 = 202;
++  constexpr uint64_t LinuxIoctl64 = 16;
+   constexpr uint64_t PrivateAndClockFlags = 128 | 256;
+   constexpr uint64_t FutexWait = 0;
+   constexpr uint64_t FutexWaitBitset = 9;
+-  const auto Operation = Frame->State.gregs[X86State::REG_RSI] & ~PrivateAndClockFlags;
++  // Linux ntsync UAPI: _IOWR('N', 0x82/0x83, struct ntsync_wait_args).
++  constexpr uint32_t NtSyncWaitAny = 0xc0284e82;
++  constexpr uint32_t NtSyncWaitAll = 0xc0284e83;
++  const auto Syscall = Frame->State.gregs[X86State::REG_RAX];
++  const auto Argument = Frame->State.gregs[X86State::REG_RSI];
++  const auto FutexOperation = Argument & ~PrivateAndClockFlags;
++  const auto IoctlRequest = static_cast<uint32_t>(Argument);
++  const bool Futex = ParkFutex && Syscall == LinuxFutex64 &&
++                     (FutexOperation == FutexWait || FutexOperation == FutexWaitBitset) &&
++                     Frame->State.gregs[X86State::REG_R10] == 0;
++  const bool NtSync = ParkNtSync && Syscall == LinuxIoctl64 &&
++                      (IoctlRequest == NtSyncWaitAny || IoctlRequest == NtSyncWaitAll);
+   auto* Backend = static_cast<Arm64JITCore*>(Thread->CPUBackend.get());
+-  const bool Park = ParkFutex && Backend->CTX->Config.Is64BitMode() &&
+-                    Frame->State.gregs[X86State::REG_RAX] == LinuxFutex64 &&
+-                    (Operation == FutexWait || Operation == FutexWaitBitset) &&
+-                    Frame->State.gregs[X86State::REG_R10] == 0 && Frame->SignalHandlerRefCounter == 0;
++  const bool Park = (Futex || NtSync) && Backend->CTX->Config.Is64BitMode() &&
++                    Frame->SignalHandlerRefCounter == 0;
+   if (Park) {
+     // The return PC belongs to the dispatcher, and guest signals stay deferred during the syscall.
+     auto Invalidation = GuardSignalDeferringSection<std::unique_lock>(Backend->CTX->CodeInvalidationMutex, Thread);

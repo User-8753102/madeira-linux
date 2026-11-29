@@ -1,0 +1,585 @@
+diff --git a/CodeEmitter/CodeEmitter/Buffer.h b/CodeEmitter/CodeEmitter/Buffer.h
+index 602eeb6..e9777e2 100644
+--- a/CodeEmitter/CodeEmitter/Buffer.h
++++ b/CodeEmitter/CodeEmitter/Buffer.h
+@@ -16,7 +16,8 @@ public:
+     SetBuffer(Base, BaseSize);
+   }
+
+-  void SetBuffer(uint8_t* Base, uint64_t BaseSize) {
++  void SetBuffer(uint8_t* Base, uint64_t BaseSize, uint8_t* WriteBase = nullptr) {
++    WritableBase = WriteBase ? WriteBase : Base;
+     BufferBase = Base;
+     CurrentOffset = BufferBase;
+     Size = BaseSize;
+@@ -25,7 +26,7 @@ public:
+   template<typename T>
+   requires (std::is_trivially_copyable_v<T>)
+   void dcn(const T& Data) {
+-    std::memcpy(CurrentOffset, &Data, sizeof(Data));
++    std::memcpy(WritableBase + GetCursorOffset(), &Data, sizeof(Data));
+     CurrentOffset += sizeof(Data);
+   }
+   void dc8(uint8_t Data) {
+@@ -43,7 +44,7 @@ public:
+
+   void EmitString(const char* String) {
+     const auto StringLength = strlen(String);
+-    memcpy(CurrentOffset, String, StringLength);
++    memcpy(WritableBase + GetCursorOffset(), String, StringLength);
+     CurrentOffset += StringLength;
+   }
+
+@@ -53,7 +54,7 @@ public:
+     if (!CurrentAlignment) {
+       return;
+     }
+-    std::memset(CurrentOffset, 0, Size - CurrentAlignment);
++    std::memset(WritableBase + GetCursorOffset(), 0, Size - CurrentAlignment);
+     CurrentOffset += Size - CurrentAlignment;
+   }
+
+@@ -93,6 +94,7 @@ public:
+
+ protected:
+
++  uint8_t* WritableBase;
+   uint8_t* BufferBase;
+   uint8_t* CurrentOffset;
+   uint64_t Size;
+diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
+index 001adcb..7a4b5cf 100644
+--- a/CodeEmitter/CodeEmitter/Emitter.h
++++ b/CodeEmitter/CodeEmitter/Emitter.h
+@@ -671,7 +671,7 @@ public:
+       uint32_t Inst = *Instruction & ~InstMask;
+       Inst |= (Offset & 0b11) << 29;
+       Inst |= (Offset >> 2) << 5;
+-      *Instruction = Inst;
++      *reinterpret_cast<uint32_t*>(WritableBase + GetCursorOffsetFromAddress(Instruction)) = Inst;
+       break;
+     }
+     case ForwardLabel::InstType::ADRP: {
+@@ -689,7 +689,7 @@ public:
+       uint32_t Inst = *Instruction & ~InstMask;
+       Inst |= (Offset & 0b11) << 29;
+       Inst |= (Offset >> 2) << 5;
+-      *Instruction = Inst;
++      *reinterpret_cast<uint32_t*>(WritableBase + GetCursorOffsetFromAddress(Instruction)) = Inst;
+       break;
+     }
+     case ForwardLabel::InstType::B: {
+@@ -704,7 +704,7 @@ public:
+       uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
+       uint32_t Inst = *Instruction & ~InstMask;
+       Inst |= Offset;
+-      *Instruction = Inst;
++      *reinterpret_cast<uint32_t*>(WritableBase + GetCursorOffsetFromAddress(Instruction)) = Inst;
+
+       break;
+     }
+@@ -720,7 +720,7 @@ public:
+       uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
+       uint32_t Inst = *Instruction & ~(InstMask << 5);
+       Inst |= Offset << 5;
+-      *Instruction = Inst;
++      *reinterpret_cast<uint32_t*>(WritableBase + GetCursorOffsetFromAddress(Instruction)) = Inst;
+
+       break;
+     }
+@@ -737,7 +737,7 @@ public:
+       uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
+       uint32_t Inst = *Instruction & ~(InstMask << 5);
+       Inst |= Offset << 5;
+-      *Instruction = Inst;
++      *reinterpret_cast<uint32_t*>(WritableBase + GetCursorOffsetFromAddress(Instruction)) = Inst;
+       break;
+     }
+     case ForwardLabel::InstType::LONG_ADDRESS_GEN: {
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 213c328..567e25b 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -7,6 +7,7 @@
+ #include "Interface/Core/LookupCache.h"
+ #include "Utils/MemberFunctionToPointer.h"
+
++#include <FEXCore/Utils/CodeArena.h>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/CoreState.h>
+ #include <FEXCore/Core/SignalDelegator.h>
+@@ -31,6 +32,15 @@
+
+ namespace FEXCore::CPU {
+
++static void* AllocateDispatcher(size_t Size) {
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    return Arena->Allocate(Size);
++  }
++#endif
++  return FEXCore::Allocator::VirtualAlloc(Size, true);
++}
++
+ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame) {
+   CTX->SyscallHandler->SleepThread(CTX, Frame);
+ }
+@@ -38,8 +48,16 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
+ constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_HOST_PAGE_SIZE * 4;
+
+ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+-  : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
++  : Arm64Emitter(ctx, AllocateDispatcher(MAX_DISPATCHER_CODE_SIZE), MAX_DISPATCHER_CODE_SIZE)
+   , CTX {ctx} {
++#ifdef __APPLE__
++  if (FEXCore::CodeArena::Active) {
++    if (!GetBufferBase()) {
++      return;
++    }
++    SetBuffer(GetBufferBase(), GetBufferSize(), FEXWritableCode(GetBufferBase(), GetBufferSize()));
++  }
++#endif
+   {
+     // Darwin port: the dispatcher is emitted straight into a MAP_JIT buffer, which is writable only inside this scope.
+     // Nothing may be executed from that buffer until the scope closes (EmitDispatcher ends with ClearICache).
+@@ -51,6 +69,11 @@ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+ }
+
+ Dispatcher::~Dispatcher() {
++#ifdef __APPLE__
++  if (FEXCore::CodeArena::Active) {
++    return;
++  }
++#endif
+   auto BufferSize = GetBufferSize();
+   if (BufferSize) {
+     FEXCore::Allocator::VirtualFree(GetBufferBase(), BufferSize);
+@@ -74,6 +97,7 @@ void Dispatcher::EmitDispatcher() {
+   //    Ptr();
+   // }
+
++  ARMEmitter::BiDirectionalLabel Stop;
+   ARMEmitter::ForwardLabel l_CTX;
+   ARMEmitter::ForwardLabel l_Sleep;
+   ARMEmitter::ForwardLabel l_CompileBlock;
+@@ -243,6 +267,7 @@ void Dispatcher::EmitDispatcher() {
+   }
+
+   {
++    (void)Bind(&Stop);
+     ThreadStopHandlerAddressSpillSRA = GetCursorAddress<uint64_t>();
+     SpillStaticRegs(TMP1);
+
+@@ -316,6 +341,11 @@ void Dispatcher::EmitDispatcher() {
+       FillStaticRegs();
+     });
+
++#ifdef __APPLE__
++    if (FEXCore::CodeArena::Active) {
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Stop);
++    }
++#endif
+     br(TMP1);
+   }
+
+@@ -351,6 +381,11 @@ void Dispatcher::EmitDispatcher() {
+     });
+
+     // Jump to the compiled block
++#ifdef __APPLE__
++    if (FEXCore::CodeArena::Active) {
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Stop);
++    }
++#endif
+     br(TMP1);
+   }
+
+@@ -384,6 +419,11 @@ void Dispatcher::EmitDispatcher() {
+     });
+
+     // Jump to the compiled block
++#ifdef __APPLE__
++    if (FEXCore::CodeArena::Active) {
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Stop);
++    }
++#endif
+     br(TMP1);
+   }
+
+@@ -541,6 +581,20 @@ void Dispatcher::EmitDispatcher() {
+       blr(ARMEmitter::Reg::r3);
+     }
+
++#ifdef __APPLE__
++    if (FEXCore::CodeArena::Active) {
++      ARMEmitter::ForwardLabel Continue;
++      ldr(TMP1, STATE_PTR(CpuStateFrame, State.rip));
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Continue);
++      str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
++      ldr(TMP1, STATE_PTR(CpuStateFrame, ReturningStackLocation));
++      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, TMP1);
++      PopCalleeSavedRegisters();
++      ret();
++      (void)Bind(&Continue);
++    }
++#endif
++
+     // Fix the stack and any values that were stepped on
+     // Syscall result is in any static register that the frontend desired.
+     FillStaticRegs({
+@@ -671,7 +725,14 @@ void Dispatcher::EmitDispatcher() {
+
+   Start = reinterpret_cast<uint64_t>(DispatchPtr);
+   End = GetCursorAddress<uint64_t>();
+-  ClearICache(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    Arena->Publish(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
++  } else
++#endif
++  {
++    ClearICache(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
++  }
+
+   if (CTX->Config.BlockJITNaming()) {
+     fextl::string Name = fextl::fmt::format("Dispatch_{}", FHU::Syscalls::gettid());
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 233a535..87d9bd8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -22,6 +22,7 @@ $end_info$
+ #include "Utils/MemberFunctionToPointer.h"
+ #include "Utils/variable_length_integer.h"
+
++#include <FEXCore/Utils/CodeArena.h>
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include <FEXCore/Utils/Allocator.h>
+@@ -533,6 +534,16 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
+   }
+ }
+
++static void PublishCode(void* RX, size_t Size) {
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    Arena->Publish(RX, Size);
++    return;
++  }
++#endif
++  ARMEmitter::Emitter::ClearICache(RX, Size);
++}
++
+ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Call) {
+   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+@@ -549,9 +560,9 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
+
+   {
+     FEXCore::Utils::JITWriteScope WriteScope; // Darwin port: patching a MAP_JIT region
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+   }
+-  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
++  PublishCode(reinterpret_cast<void*>(CallerAddress), 4);
+ }
+
+ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
+@@ -563,9 +574,9 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
+
+   {
+     FEXCore::Utils::JITWriteScope WriteScope; // Darwin port: patching a MAP_JIT region
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(reinterpret_cast<uint32_t*>(JumpThunkStartAddress))).store(BranchInst, std::memory_order::relaxed);
+   }
+-  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++  PublishCode(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+
+   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
+ }
+@@ -591,7 +602,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+       // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
+       auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+       HostCode = static_cast<Context::ContextImpl*>(Thread->CTX)->CompileBlock(Frame, GuestRip, 0);
+-      if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
++      if (!HostCode || Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+         return HostCode;
+       }
+     }
+@@ -633,25 +644,34 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+
+     {
+       FEXCore::Utils::JITWriteScope WriteScope; // Darwin port: patching a MAP_JIT region
+-      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++      std::atomic_ref<uint32_t>(*FEXWritableCode(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+     }
+-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
++    PublishCode(reinterpret_cast<void*>(CallerAddress), 4);
+   } else {
+     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+     // Darwin port: Record lives inside the code buffer, so both stores below need the MAP_JIT write scope. The scope is
+     // closed before ClearICache and before returning into JIT code.
+     FEXCore::Utils::JITWriteScope WriteScope;
+-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
++    // The thunk aligns the link record to 8 bytes despite its packed type.
++    const auto HostCodeAddress = reinterpret_cast<uintptr_t>(Record) + offsetof(FEXCore::Context::ExitFunctionLinkData, HostCode);
++    auto* HostCodeRX = reinterpret_cast<uint64_t*>(HostCodeAddress);
++    auto* HostCodeRW = FEXWritableCode(HostCodeRX);
++    std::atomic_ref<uint64_t>(*HostCodeRW).store(HostCode, std::memory_order::seq_cst);
++#ifdef __APPLE__
++    if (FEXCore::CodeArena::Active) {
++      PublishCode(HostCodeRX, sizeof(*HostCodeRX));
++    }
++#endif
+ #ifdef ARCHITECTURE_arm64
+     // Make memory write visible to other threads reading the same location
+-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
++    asm volatile("dc cvau, %0; dsb ish" : : "r"(HostCodeRW) :);
+ #endif
+
+     uint32_t LdrInst = 0;
+     ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
+-    LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
+-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++    LdrEmit.ldr(TMP1, HostCodeAddress - JumpThunkStartAddress);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(reinterpret_cast<uint32_t*>(JumpThunkStartAddress))).store(LdrInst, std::memory_order::relaxed);
++    PublishCode(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+
+     Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+   }
+@@ -887,6 +907,11 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+     AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size);
+
+     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
++#ifdef __APPLE__
++      if (FEXCore::CodeArena::Active) {
++        return {};
++      }
++#endif
+       // If it didn't fit then clear the buffer and try again.
+       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
+       CTX->ClearCodeCache(ThreadState);
+@@ -1169,6 +1194,11 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     LOGMAN_THROW_A_FMT(CodeData.Size % 16 == 0, "Needs to be 16B aligned!");
+
+     auto AllocatedInfo = AllocateCodeBufferInSharedCache(CodeData.Size);
++    if (!AllocatedInfo.BufferAllocationOffset) {
++      TempCodeBufferAllocator.DelayedDisownBuffer();
++      this->IR = nullptr;
++      return {};
++    }
+     // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
+     LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
+                                                                                                       "aligned?");
+@@ -1185,13 +1215,20 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     // Copy over CodeBuffer contents
+     {
+       FEXCore::Utils::JITWriteScope WriteScope; // Darwin port: the shared code buffer is a MAP_JIT region
+-      memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
++      memcpy(FEXWritableCode(AllocatedInfo.BufferAllocationOffset, CodeData.Size), TempCodeBuffer, CodeData.Size);
+     }
+   }
+
+   TempCodeBufferAllocator.DelayedDisownBuffer();
+
+-  ClearICache(CodeBegin, CodeOnlySize);
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    Arena->Publish(CodeData.BlockBegin, CodeData.Size);
++  } else
++#endif
++  {
++    ClearICache(CodeBegin, CodeOnlySize);
++  }
+
+ #ifdef VIXL_DISASSEMBLER
+   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
+@@ -1231,11 +1268,14 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
++  if (!Dest) {
++    return {};
++  }
+   {
+     FEXCore::Utils::JITWriteScope WriteScope; // Darwin port: the shared code buffer is a MAP_JIT region
+-    memcpy(Dest, HostBytes.data(), HostBytes.size());
++    memcpy(FEXWritableCode(Dest, HostBytes.size()), HostBytes.data(), HostBytes.size());
+   }
+-  ClearICache(Dest, HostBytes.size());
++  PublishCode(Dest, HostBytes.size());
+
+   CPUBackend::CompiledCode Result;
+   Result.BlockBegin = Dest;
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index d512692..29d645f 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -2,6 +2,7 @@
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
+
++#include <FEXCore/Utils/CodeArena.h>
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -21,7 +22,14 @@ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 512;
+
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    Ptr = static_cast<uint8_t*>(Arena->Allocate(Size));
++  } else
++#endif
++  {
++    Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++  }
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+
+ #ifndef __APPLE__
+@@ -62,6 +70,11 @@ CodeBuffer::~CodeBuffer() {
+       PatchRegion.Freed(reinterpret_cast<uint64_t>(ZoneCodeEnd(Zone)));
+     }
+   }
++#ifdef __APPLE__
++  if (FEXCore::CodeArena::Active) {
++    return;
++  }
++#endif
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
+
+@@ -110,6 +123,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+   if (!Latest) {
++#ifdef __APPLE__
++    if (auto* Arena = FEXCore::CodeArena::Active) {
++      return AllocateNew(Arena->InitialCacheSize);
++    }
++#endif
+     AllocateNew(INITIAL_CODE_SIZE);
+   }
+   return Latest;
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index a8fe2a9..9941f5d 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2,6 +2,7 @@
+
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Context/Context.h"
++#include <FEXCore/Utils/CodeArena.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+
+ #include <FEXCore/Debug/InternalThreadState.h>
+@@ -121,6 +122,12 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
+ }
+
+ static void ClearICache(void* Begin, std::size_t Length) {
++#ifdef __APPLE__
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    Arena->Publish(Begin, Length);
++    return;
++  }
++#endif
+   __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
+ }
+
+@@ -2107,7 +2114,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   // Darwin port: the lock word and the instructions patched below live in a MAP_JIT region. The write scope is declared
+   // before the lock so that the unlock store still happens in write mode. Nothing here executes JIT code.
+   FEXCore::Utils::JITWriteScope WriteScope;
+-  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
++  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(FEXWritableCode(&InlineTail->SpinLockFutex));
+
+   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
+       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
+@@ -2117,9 +2124,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     LDR |= DataReg;
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+       // Ordering matters with cross-thread visibility!
+-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[1])).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(LDR, std::memory_order_release);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[0])).store(LDR, std::memory_order_release);
+     ClearICache(&PC[0], 8);
+     // With the instruction modified, now execute again.
+     return 0;
+@@ -2129,9 +2136,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     STR |= AddrReg << 5;
+     STR |= DataReg;
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[-1])).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(STR, std::memory_order_release);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[0])).store(STR, std::memory_order_release);
+     ClearICache(&PC[-1], 8);
+     // Back up one instruction and have another go
+     return -4;
+@@ -2144,9 +2151,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     LDUR |= Instr & (0b1'1111'1111 << 12);
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+       // Ordering matters with cross-thread visibility!
+-      std::atomic_ref<uint32_t>(PC[1]).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[1])).store(DMB_LD, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(LDUR, std::memory_order_release);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[0])).store(LDUR, std::memory_order_release);
+     ClearICache(&PC[0], 8);
+     // With the instruction modified, now execute again.
+     return 0;
+@@ -2157,9 +2164,9 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     STUR |= DataReg;
+     STUR |= Instr & (0b1'1111'1111 << 12);
+     if (HandleType != UnalignedHandlerType::NonAtomic) {
+-      std::atomic_ref<uint32_t>(PC[-1]).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
++      std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[-1])).store(DMB, std::memory_order_release); // Back-patch the half-barrier.
+     }
+-    std::atomic_ref<uint32_t>(PC[0]).store(STUR, std::memory_order_release);
++    std::atomic_ref<uint32_t>(*FEXWritableCode(&PC[0])).store(STUR, std::memory_order_release);
+
+     ClearICache(&PC[-1], 8);
+     // Back up one instruction and have another go
+diff --git a/FEXCore/include/FEXCore/Utils/CodeArena.h b/FEXCore/include/FEXCore/Utils/CodeArena.h
+new file mode 100644
+index 0000000..40ecf87
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/CodeArena.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstddef>
++
++#ifdef __APPLE__
++namespace FEXCore::CodeArena {
++// The host installs these callbacks before creating the context and keeps
++// them alive until after its destruction. One arena per process.
++struct Hooks {
++  void* (*Allocate)(size_t);
++  void* (*Writable)(const void*, size_t);
++  void (*Publish)(void*, size_t);
++  size_t InitialCacheSize;
++};
++
++inline Hooks* Active {};
++}
++
++template<typename T>
++T* FEXWritableCode(T* Address, size_t Size = sizeof(T)) {
++  if (auto* Arena = FEXCore::CodeArena::Active) {
++    return static_cast<T*>(Arena->Writable(Address, Size));
++  }
++  return Address;
++}
++#else
++template<typename T>
++T* FEXWritableCode(T* Address, size_t = sizeof(T)) {
++  return Address;
++}
++#endif
