@@ -502,7 +502,8 @@ struct EAInstalledGame: Codable, Sendable {
         let launchID = UUID().uuidString.lowercased()
         // Local test build: a game bought on Steam names Steam as its source (the EA app's
         // values for it are not verified; EASteamProxyIpcPort stays 0, there is no Steam proxy).
-        let source = game(id)?.steam == true ? "STEAM" : "EA"
+        // Tried on NFS Heat (29 Nov): no change, so EA stays the default; MADEIRA_EA_STEAM_SOURCE=1 turns it on.
+        let source = game(id)?.steam == true && MadeiraConfig.flag("MADEIRA_EA_STEAM_SOURCE", fallback: false) ? "STEAM" : "EA"
         EALog.event("[ea-launch] id=\(id) entitlement-source=\(source)")
         let environment: [String: String] = [
             "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": source, "EAExternalSource": source, "EAFreeTrialGame": "false",
