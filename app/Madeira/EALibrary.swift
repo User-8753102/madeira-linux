@@ -499,8 +499,12 @@ struct EAInstalledGame: Codable, Sendable {
             handle(error, context: "launch token id=\(id)", report: false)
         }
         let launchID = UUID().uuidString.lowercased()
+        // Local test build: a game bought on Steam names Steam as its source (the EA app's
+        // values for it are not verified; EASteamProxyIpcPort stays 0, there is no Steam proxy).
+        let source = game(id)?.steam == true ? "STEAM" : "EA"
+        EALog.event("[ea-launch] id=\(id) entitlement-source=\(source)")
         let environment: [String: String] = [
-            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": "EA", "EAExternalSource": "EA", "EAFreeTrialGame": "false",
+            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": source, "EAExternalSource": source, "EAFreeTrialGame": "false",
             "EAGameLocale": "en_US", "EAGenericAuthToken": session.accessToken, "EALaunchCode": "unavailable", "EALaunchOwner": "EA",
             "EALaunchEAID": session.displayName, "EALaunchEnv": "production", "EALaunchOfflineMode": "false", "EALsxPort": String(EAService.port),
             "EARtPLaunchCode": String(EALSXCrypto.launchCode()), "EASecureLaunchTokenTemp": session.userID, "EASteamProxyIpcPort": "0",

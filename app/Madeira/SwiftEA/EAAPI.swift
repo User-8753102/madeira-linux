@@ -75,6 +75,8 @@ struct EAOwnedGame: Codable, Identifiable, Hashable, Sendable {
     /// The program the catalog names when the manifest has none.
     var executePath: String?
     var multiplayerID: String?
+    /// Local test build: bought on Steam and linked to the EA account (nil = EA store).
+    var steam: Bool?
     var cover: URL?
     var wide: URL?
 }
@@ -466,8 +468,13 @@ final class EAAPI: @unchecked Sendable {
         // app lists them). STEAM as a storefront value is not verified against EA's schema:
         // a refused query falls back to the EA store only, as before.
         do {
-            let games = try await ownedGames(storefronts: "[EA, STEAM]")
-            LogStore.shared.log("[ea-library] owned games with the Steam storefront: \(games.count)")
+            var games = try await ownedGames(storefronts: "[EA, STEAM]")
+            // Which of them came from Steam: the launch names Steam as their entitlement source.
+            if let steamOnly = try? await ownedGames(storefronts: "[STEAM]") {
+                let ids = Set(steamOnly.map(\.id)), slugs = Set(steamOnly.map(\.slug).filter { !$0.isEmpty })
+                for i in games.indices where ids.contains(games[i].id) || slugs.contains(games[i].slug) { games[i].steam = true }
+            }
+            LogStore.shared.log("[ea-library] owned games with the Steam storefront: \(games.count), from Steam: \(games.filter { $0.steam == true }.map(\.id))")
             return games
         } catch {
             LogStore.shared.log("[ea-library] Steam storefront refused (\(error.localizedDescription)); EA store only", level: .error)
