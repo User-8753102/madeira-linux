@@ -293,7 +293,9 @@ final class EADownloader: @unchecked Sendable {
             if !verifyAll, journal.contains(entry), size == entry.uncompressedSize { kept += 1; continue }
             if !verifyAll, let old = previousByName[entry.name], old.crc32 == entry.crc32, old.uncompressedSize == entry.uncompressedSize,
                size == entry.uncompressedSize { kept += 1; continue }
-            if verifyAll, size == entry.uncompressedSize { toVerify.append(entry); verifyBytes += entry.uncompressedSize; continue }
+            // Local test build: a first install (no previous list) also checks files already in
+            // the folder (a copy brought by cable) and keeps the ones whose CRC matches.
+            if verifyAll || previous == nil, size == entry.uncompressedSize { toVerify.append(entry); verifyBytes += entry.uncompressedSize; continue }
             toFetch.append(entry)
         }
         if !toVerify.isEmpty {
