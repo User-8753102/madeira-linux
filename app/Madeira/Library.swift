@@ -445,6 +445,23 @@ struct LibraryEntry: Codable, Identifiable {
     /// (validated on iPhone by ObeliskHello, 16 Nov 2026), never epicAntiCheatOffProgram.
     /// Other Epic games start the program Epic names.
     static let wineLinuxEpicProgram: [String: String] = ["Sugar": "Binaries/Win64/RocketLeague_EAC.exe"]
+    /// A game added by hand (no store): it may run under Wine Linux too (local test build).
+    var isAddedByHand: Bool {
+        desktop != true && steamAppID == nil && epicAppName == nil && gogProductID == nil
+            && itchGameID == nil && eaOfferID == nil && !isBatch
+    }
+    /// The Linux prefix key of a game added by hand (ObeliskLinuxSession.gameHome).
+    var wineLinuxCustomKey: String { "custom-" + id.uuidString }
+    /// A game added by hand, split for Wine Linux: the game's top folder under drive_c
+    /// (mounted read-only at /opt/game) and the program inside it. The top folder is the
+    /// first folder under C:\, or the second one under Program Files, Games or users.
+    var wineLinuxCustomFolderAndProgram: (folder: String, program: String)? {
+        let parts = relativePath.split(separator: "/").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        let nested = ["program files", "program files (x86)", "games", "users"].contains(parts[0].lowercased())
+        let depth = nested && parts.count >= 3 ? 2 : 1
+        return (parts[..<depth].joined(separator: "/"), parts[depth...].joined(separator: "/"))
+    }
     /// Fastsync's per-game switches, used only while Settings › Sync engine is
     /// Fastsync: "Fast synchronization" (nil = on; off gives this game Wine's
     /// standard sync) and "Fast semaphore waits" (nil = off). Optional, so older
@@ -3453,6 +3470,22 @@ struct LibraryDetail: View {
     }
 
     @ViewBuilder private var launchPage: some View {
+        // Local test build: a game added by hand may run under Wine Linux too.
+        if ObeliskLinuxSession.bundled, entry.isAddedByHand {
+            Section {
+                Picker("Engine", selection: Binding(get: { entry.engine ?? "ios" }, set: {
+                    entry.engine = $0 == "ios" ? nil : $0; model.save(entry)
+                })) {
+                    Text("Wine iOS").tag("ios")
+                    Text("Wine Linux").tag("linux")
+                }
+                if entry.runsOnWineLinux { LinuxPrefixResetRow(key: entry.wineLinuxCustomKey) }
+            } header: { Text("Engine") } footer: {
+                Text(entry.runsOnWineLinux
+                     ? "Wine Linux (test): the game's folder under C:\\ is mounted read-only in a Linux environment with its own new Linux prefix. Start options below are not used. Madeira has to restart before switching engines."
+                     : "Wine iOS is Madeira's own engine.")
+            }
+        }
         // ml1163: how the program starts. Not for the Desktop entry, nor for a Steam
         // game started through Madeira Dock, whose desktop and command are Dock's:
         // there these choices would do nothing.

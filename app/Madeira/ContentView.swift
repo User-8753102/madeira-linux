@@ -2964,6 +2964,7 @@ struct ContentView: View {
     /// guest, its own Linux prefix is used, and it starts with its anti-cheat
     /// (LibraryEntry.wineLinuxEpicProgram). Only Epic games for now.
     private func startWineLinuxEntry(_ entry: LibraryEntry) {
+        if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
         guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
             library.error = "Wine Linux starts Epic games only for now."; return
         }
@@ -2989,6 +2990,38 @@ struct ContentView: View {
             game.arguments = []
             if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
         }
+    }
+
+    /// Local test build: a game added by hand under Wine Linux. Its top folder under drive_c is
+    /// mounted read-only at /opt/game, it gets its own Linux prefix (made by Wine on the first
+    /// start) and its Launch arguments, split on spaces with "double quotes" kept together.
+    private func startWineLinuxCustomEntry(_ entry: LibraryEntry) {
+        guard let split = entry.wineLinuxCustomFolderAndProgram else {
+            library.error = "Wine Linux needs the program inside a folder of C:\\ (not at its root)."; return
+        }
+        let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+        let game = ObeliskLinuxGame(
+            key: entry.wineLinuxCustomKey, title: entry.title,
+            folder: LibraryModel.drive.appendingPathComponent(split.folder, isDirectory: true),
+            program: split.program,
+            arguments: Self.splitLinuxArguments(entry.arguments),
+            width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+            arenaMB: 768)
+        if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+        logStore.log("[obelisk-linux] play custom \(entry.title) folder=\(split.folder) program=\(split.program) args=\(game.arguments.count)")
+        ObeliskLinuxSession.shared.startGame(game, entry: entry)
+        if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+    }
+
+    private static func splitLinuxArguments(_ line: String) -> [String] {
+        var out: [String] = [], current = "", quoted = false, started = false
+        for c in line {
+            if c == "\"" { quoted.toggle(); started = true }
+            else if c.isWhitespace && !quoted { if started { out.append(current); current = ""; started = false } }
+            else { current.append(c); started = true }
+        }
+        if started { out.append(current) }
+        return out
     }
 
     /// The rest of Play, with JIT on: checks the entry's launch profile and starts it.
