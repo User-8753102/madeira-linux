@@ -462,10 +462,24 @@ final class EAAPI: @unchecked Sendable {
     /// The account's PC games (base games only, every page), with what the catalog says
     /// about installing and starting each.
     func ownedGames() async throws -> [EAOwnedGame] {
+        // Local test build: also the games bought on Steam and linked to the EA account (the EA
+        // app lists them). STEAM as a storefront value is not verified against EA's schema:
+        // a refused query falls back to the EA store only, as before.
+        do {
+            let games = try await ownedGames(storefronts: "[EA, STEAM]")
+            LogStore.shared.log("[ea-library] owned games with the Steam storefront: \(games.count)")
+            return games
+        } catch {
+            LogStore.shared.log("[ea-library] Steam storefront refused (\(error.localizedDescription)); EA store only", level: .error)
+            return try await ownedGames(storefronts: "[EA]")
+        }
+    }
+
+    private func ownedGames(storefronts: String) async throws -> [EAOwnedGame] {
         let query = """
         query MadeiraOwnedGames($next: String, $limit: Int) {
           me {
-            ownedGameProducts(storefronts: [EA], locale: "en", paging: {limit: $limit, next: $next}, productFound: true,
+            ownedGameProducts(storefronts: \(storefronts), locale: "en", paging: {limit: $limit, next: $next}, productFound: true,
                               orderBy: {field: NAME, direction: ASC}, type: [DIGITAL_FULL_GAME, PACKAGED_FULL_GAME],
                               downloadableOnly: false, entitlementEnabled: true, platforms: [PC]) {
               next
@@ -475,7 +489,7 @@ final class EAAPI: @unchecked Sendable {
                   id name downloadable gameSlug
                   trialDetails { trialType }
                   baseItem(availabilities: [VISIBLE]) { title id baseGameSlug gameType }
-                  gameProductUser(storefronts: [EA]) { status gameProductUserTrial { trialTimeRemainingSeconds } }
+                  gameProductUser(storefronts: \(storefronts)) { status gameProductUserTrial { trialTimeRemainingSeconds } }
                 }
               }
             }
