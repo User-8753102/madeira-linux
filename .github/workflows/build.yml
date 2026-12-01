@@ -5,6 +5,11 @@ on:
     branches: [main, 'codex/pr-build-*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      nyxian_kit:
+        description: 'Also make the Nyxian kit (Madeira-Nyxian.zip) to build Madeira on iPhone/iPad'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,7 +27,8 @@ jobs:
     runs-on: xcode-27
     outputs:
       ipa: ${{ steps.key.outputs.ipa }}
-      reuse: ${{ steps.ipa.outputs.cache-hit }}
+      # A Nyxian kit needs a real Xcode build, so it never reuses a cached IPA.
+      reuse: ${{ inputs.nyxian_kit != true && steps.ipa.outputs.cache-hit == 'true' }}
       sdk: ${{ steps.sdk.outputs.key }}
       ipaenv: ${{ steps.sdk.outputs.ipa }}
     steps:
@@ -396,6 +402,38 @@ jobs:
           merge-multiple: true
       - name: Build IPA
         run: tools/build-ipa.sh
+      - name: Make Nyxian kit
+        if: inputs.nyxian_kit == true
+        run: |
+          python3 tools/nyxian/make-kit.py \
+            --root "$PWD" \
+            --derived app/DerivedData \
+            --log dist/xcodebuild.log \
+            --app app/DerivedData/Build/Products/Debug-iphoneos/Madeira.app \
+            --out dist/Madeira-Nyxian \
+            --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            --entitlements app/Madeira/Madeira.entitlements \
+            --deployment-target 18.0
+          cp dist/Madeira-Nyxian/NYXIAN-KIT-REPORT.txt dist/
+          (cd dist && /usr/bin/ditto -c -k --keepParent Madeira-Nyxian Madeira-Nyxian.zip)
+          ls -la dist
+      - name: Upload Nyxian kit
+        if: inputs.nyxian_kit == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Madeira-Nyxian
+          path: dist/Madeira-Nyxian.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Nyxian kit report
+        if: always() && inputs.nyxian_kit == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Madeira-Nyxian-report
+          path: |
+            dist/NYXIAN-KIT-REPORT.txt
+            dist/xcodebuild.log
+          if-no-files-found: warn
       - uses: actions/cache/save@v4
         with:
           key: ${{ needs.plan.outputs.ipa }}
