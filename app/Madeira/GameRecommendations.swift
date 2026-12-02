@@ -1393,7 +1393,7 @@ enum GameRecommendations {
     /// (MADEIRA_SRW_HANG_KILL_S = 40), so the client starts a new web helper; the holders
     /// are logged at 30 s.
     static let steamBigPicture = GameRecommendation(
-        id: "steam-big-picture", title: "Steam Big Picture", version: 6,
+        id: "steam-big-picture", title: "Steam Big Picture", version: 7,
         config: """
         # Madeira's recommended settings for Steam Big Picture.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
@@ -1411,6 +1411,10 @@ enum GameRecommendations {
         env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_GDI_SHARED_SECTION = 1
         env.MADEIRA_STEAM_ALLOW_CRASHPAD = 1
+        # v7 (camhoc, 2 Dec): the 64-bit steamwebhelper.exe stopped in PartitionAlloc's int3 (80000003) when its
+        # pools were refused; these give it SocialClubHelper's address-space layout.
+        env.MADEIRA_SC_PA_POOLS = 2
+        env.MADEIRA_CEF_PA_EXES = steamwebhelper.exe
         env.MADEIRA_CEF_VERBOSE = 0
         env.MADEIRA_SRW_HANG_KILL_S = 40
         env.MADEIRA_TOUCH_MOUSE = 1
