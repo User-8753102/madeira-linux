@@ -772,8 +772,9 @@ struct LibraryEntry: Codable, Identifiable {
     @MainActor static func bigPictureTarget(in entries: [LibraryEntry]) -> LibraryEntry {
         entries.first(where: { $0.bigPicture == true }) ?? .bigPictureEntry
     }
-    /// Whether the library lists this entry: a Big Picture entry only while Big Picture is shown.
-    var listedInLibrary: Bool { bigPicture != true || Self.bigPictureShown }
+    /// Whether the library lists this entry: never a Big Picture entry in this build, which starts
+    /// Big Picture from its menu beside "+" (Twenty, 2 Dec: no Big Picture card in the library).
+    var listedInLibrary: Bool { bigPicture != true }
     /// The button is offered when Big Picture's folder has a client, or the Dock's steam.exe
     /// can seed one.
     static var steamClientInstalled: Bool {
