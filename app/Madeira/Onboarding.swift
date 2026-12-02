@@ -86,6 +86,15 @@ enum OnboardingRules {
         return out
     }
 
+    /// Wine Linux (builds with the Obelisk engine): the Linux runtime is offered on Get Game Parts.
+    /// When no Microsoft part brought that page, it is added just before the done page.
+    static func addingLinuxRuntime(_ steps: [Step], offer: Bool) -> [Step] {
+        guard offer, !steps.contains(.gameParts), let done = steps.firstIndex(of: .done) else { return steps }
+        var out = steps
+        out.insert(.gameParts, at: done)
+        return out
+    }
+
     /// Whether there is anything to set up between the welcome and done pages.
     static func hasSetup(_ steps: [Step]) -> Bool {
         steps.contains(.jit) || steps.contains(.signIn) || steps.contains(.dockClient) || steps.contains(.wineMono)
@@ -134,14 +143,20 @@ enum OnboardingRules {
     /// The same for the Visual C++ runtime (VCRedist.swift): offered, when its switch is on,
     /// while the device does not hold the pinned runtime.
     private var offerVCRedist = false
+    /// Wine Linux: offered on Get Game Parts while this build has the engine and the runtime is not installed.
+    private var offerLinuxRuntime = false
+    private static func linuxRuntimeOffered() -> Bool {
+        ObeliskLinuxSession.bundled && !ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
+    }
     /// The revision this device had seen when setup opened by itself after an update (only
     /// the pages added since are shown); 0 for a new install and for Run setup again.
     @Published private(set) var since = 0
     var steps: [Step] { steps(since: since) }
     private func steps(since: Int) -> [Step] {
-        OnboardingRules.steps(signIn: SteamSignIn.isEnabled, dock: MadeiraDock.enabled, localDevVPN: offerLocalDevVPN,
+        let list = OnboardingRules.steps(signIn: SteamSignIn.isEnabled, dock: MadeiraDock.enabled, localDevVPN: offerLocalDevVPN,
                               wineMono: offerWineMono, vcRedist: offerVCRedist, since: since,
                               merged: MadeiraConfig.flag("MADEIRA_GET_GAME_PARTS"))
+        return OnboardingRules.addingLinuxRuntime(list, offer: offerLinuxRuntime)
     }
     private static func vcRedistOffered() -> Bool {
         guard VCRedistModel.enabled else { return false }
@@ -160,6 +175,7 @@ enum OnboardingRules {
         considered = true
         offerWineMono = !WineMonoModel.available
         offerVCRedist = Self.vcRedistOffered()
+        offerLinuxRuntime = Self.linuxRuntimeOffered()
         guard OnboardingRules.shouldShow(seen: Self.seen, enabled: Self.enabled, steps: steps(since: Self.seen)) else { return }
         open(reason: "revision \(Self.seen)->\(OnboardingRules.revision)", since: Self.seen)
     }
@@ -173,6 +189,7 @@ enum OnboardingRules {
         offerLocalDevVPN = !LocalDevVPN.isInstalled
         offerWineMono = !WineMonoModel.available
         offerVCRedist = Self.vcRedistOffered()
+        offerLinuxRuntime = Self.linuxRuntimeOffered()
         self.since = since
         LogStore.shared.log("[onboarding] shown reason=\(reason) steps=\(steps.map(\.rawValue).joined(separator: ","))")
         go(.welcome)
@@ -219,7 +236,10 @@ struct OnboardingView: View {
     @ObservedObject private var shortcut = JITNetworkShortcut.shared
     @ObservedObject private var mono = WineMonoModel.shared
     @ObservedObject private var redist = VCRedistModel.shared
+    @ObservedObject private var linux = LinuxRuntimeModel.shared
     @State private var showSignIn = false
+    /// Get Game Parts: the Wine Linux runtime (about 506 MB), only on builds with the Obelisk engine.
+    @State private var wantLinux = true
     /// Get Game Parts: which parts the Download button fetches, and the Details text.
     @State private var wantVC = true
     @State private var wantNet = true
@@ -740,8 +760,11 @@ struct OnboardingView: View {
         let vcNeeded = vcShown && !redist.complete
         let netNeeded = !mono.installed
         let monoBusy = mono.phase != .idle
-        let busy = redist.busy || monoBusy
-        let wanted = (wantVC && vcNeeded) || (wantNet && netNeeded)
+        let linuxShown = ObeliskLinuxSession.bundled
+        let _ = linux.generation
+        let linuxNeeded = linuxShown && !ObeliskLinuxSession.complete(ObeliskLinuxSession.runtimeState)
+        let busy = redist.busy || monoBusy || linux.busy
+        let wanted = (wantVC && vcNeeded) || (wantNet && netNeeded) || (wantLinux && linuxNeeded)
         return VStack(alignment: .leading, spacing: 18) {
             header("Get Game Parts", symbol: "shippingbox")
             Text("Most Windows games need a few Microsoft parts to start. Madeira downloads them for you.")
@@ -751,8 +774,17 @@ struct OnboardingView: View {
                 }
                 if vcShown { Divider() }
                 partRow(".NET (some games)", done: !netNeeded, on: wantNet) { wantNet.toggle() }
+                if linuxShown {
+                    Divider()
+                    partRow("Wine Linux (Easy Anti-Cheat games)", done: !linuxNeeded, on: wantLinux) { wantLinux.toggle() }
+                }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            if case .downloading(let f) = linux.phase { gamePartProgress(f, linux.status ?? "") }
+            if case .installing(let f) = linux.phase { gamePartProgress(f, linux.status ?? "") }
+            if let error = linux.error {
+                Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
+            }
             if case .downloading(let f) = redist.phase { gamePartProgress(f, redist.status) }
             if case .installing(let f) = redist.phase { gamePartProgress(f, redist.status) }
             if case .downloading(let f) = mono.phase { gamePartProgress(f, mono.status) }
@@ -765,10 +797,11 @@ struct OnboardingView: View {
             }
             if !busy {
                 if wanted {
-                    primary(redist.error == nil && mono.error == nil ? "Download" : "Try Again", symbol: "arrow.down.circle.fill") {
-                        LogStore.shared.log("[onboarding] Get Game Parts download vc=\(wantVC && vcNeeded) net=\(wantNet && netNeeded)")
+                    primary(redist.error == nil && mono.error == nil && linux.error == nil ? "Download" : "Try Again", symbol: "arrow.down.circle.fill") {
+                        LogStore.shared.log("[onboarding] Get Game Parts download vc=\(wantVC && vcNeeded) net=\(wantNet && netNeeded) linux=\(wantLinux && linuxNeeded)")
                         if wantVC && vcNeeded { redist.install() }
                         if wantNet && netNeeded { mono.install() }
+                        if wantLinux && linuxNeeded { linux.download() }
                     }
                 } else {
                     primary("Continue", symbol: "arrow.right") { model.next() }
@@ -782,6 +815,9 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Visual C++: many Windows games are built with Microsoft Visual C++ and need its 2015-2022 runtime. Madeira downloads Microsoft's own installers (about \(VCRedistPin.totalMegabytes) MB), checks them against pinned SHA-256 sums and takes the runtime out of them on this device. No Windows session runs for this.")
                     Text(".NET: some games are built on Microsoft's .NET Framework. Madeira runs them on Wine Mono, the Wine project's open-source .NET runtime, downloaded from WineHQ: about 42 MB, about 130 MB once installed.")
+                    if linuxShown {
+                        Text("Wine Linux: the Linux runtime (Voile by Zagrios) for games set to the Wine Linux engine, such as Rocket League with Easy Anti-Cheat. Downloaded from its GitHub release and checked against its SHA-256: about 506 MB, about 1.4 GB once installed. Settings › Runtimes › Wine Linux installs or removes it later.")
+                    }
                     Text("Both can also be added or removed later in Settings.")
                 }
                 .font(.footnote).foregroundStyle(.secondary)

@@ -12,8 +12,8 @@ import SwiftUI
 enum AppVersionInfo {
     static var enabled: Bool { MadeiraConfig.flag("MADEIRA_VERSION_LINE") }
     static var checkEnabled: Bool { MadeiraConfig.flag("MADEIRA_UPDATE_CHECK") }
-    static let sourceJSON = URL(string: "https://raw.githubusercontent.com/camhoc/Madeira/main/apps.json")!
-    static let sourcePage = URL(string: "https://github.com/camhoc/Madeira")!
+    static let sourceJSON = URL(string: "https://raw.githubusercontent.com/User-8753102/madeira-linux/wine-linux/apps.json")!
+    static let sourcePage = URL(string: "https://github.com/User-8753102/madeira-linux/releases")!
 
     static var version: String { (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?" }
     static var build: String { (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "?" }

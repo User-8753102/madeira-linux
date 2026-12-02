@@ -361,6 +361,8 @@ struct SettingsCreditsSection: View {
             MadeiraCredit(name: "spitefulowl", handle: "spitefulowl", role: "Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options")
             MadeiraCredit(name: "meshoklv", handle: "meshoklv", role: "Controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix")
             MadeiraCredit(name: "TheHadesc", handle: "TheHadesc", role: "Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard")
+            MadeiraCredit(name: "Twenty", handle: "User-8753102", role: "Wine Linux: the Obelisk Linux engine (LKD, FEX and Linux Wine) in Madeira, so games such as Rocket League run with Easy Anti-Cheat in its Linux mode")
+            MadeiraCredit(name: "Zagrios", handle: "Zagrios", role: "Voile and voile-lkd, the Linux runtime that Wine Linux downloads and runs on")
             MadeiraCredit(name: "camhawk", handle: "insertfloppy", role: "Get Help, an in-app helper that suggests fixes for a player's game problems, Battle.net and mod support, the nightly test builds, and fixes that got many games running")
         } header: { Text("Credits") } footer: {
             Text("Madeira is built on Wine, FEX-Emu, DXMT by Feifan He (3Shain) with the Direct3D 9 frontend by David Acevedo (dacevedo12), rpmalloc by Mattias Jansson, StikDebug, StikJIT and idevice. Thank you to everyone who contributes to these projects.")
