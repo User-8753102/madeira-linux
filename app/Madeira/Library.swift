@@ -777,7 +777,8 @@ struct LibraryEntry: Codable, Identifiable {
     }
     /// The Big Picture entry to open: the saved one if the library has it, else the built-in.
     @MainActor static func bigPictureTarget(in entries: [LibraryEntry]) -> LibraryEntry {
-        entries.first(where: { $0.bigPicture == true }) ?? .bigPictureEntry
+        // The Wine iOS entry only: the Wine Linux test entry is also bigPicture and would win once saved.
+        entries.first(where: { $0.id == bigPictureID }) ?? .bigPictureEntry
     }
     /// Whether the library lists this entry: never a Big Picture entry in this build, which starts
     /// Big Picture from its menu beside "+" (Twenty, 2 Dec: no Big Picture card in the library).
@@ -6934,10 +6935,17 @@ extension LibraryView {
                             ToolbarItem(placement: .topBarTrailing) {
                                 // A tap opens the engine choice: Wine iOS, or Wine Linux (test, its folder mounted read-write).
                                 Menu {
-                                    Button { lookPlay(LibraryEntry.bigPictureTarget(in: model.entries)) } label: {
+                                    Button {
+                                        var entry = LibraryEntry.bigPictureTarget(in: model.entries); entry.engine = nil
+                                        lookPlay(entry)
+                                    } label: {
                                         Label(L("Wine iOS"), systemImage: "iphone")
                                     }
-                                    Button { lookPlay(LibraryEntry.bigPictureLinuxEntry) } label: {
+                                    Button {
+                                        var entry = model.entries.first(where: { $0.id == LibraryEntry.bigPictureLinuxID }) ?? .bigPictureLinuxEntry
+                                        entry.engine = "linux"
+                                        lookPlay(entry)
+                                    } label: {
                                         Label(L("Wine Linux (test)"), systemImage: "server.rack")
                                     }
                                 } label: {
