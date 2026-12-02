@@ -30,8 +30,10 @@ Pour chaque passe :
    mode économie d'énergie désactivé, luminosité identique, iPhone posé à froid depuis 5 minutes, mêmes apps ouvertes en
    arrière-plan (idéalement aucune).
 3. Lancer Madeira par **StikDebug** (pas Xcode), puis Rocket League.
-4. Même scène : Free Play, terrain DFH Stadium, 10 minutes chronométrées dès que la voiture apparaît.
-   Même manette, même façon de jouer (rouler, sauter, boost en continu).
+4. Même scène : **2 matchs en ligne Occasionnel (2v2)**, joués à la suite, même serveur (région) à chaque
+   passe. C'est en ligne que Twenty voit les chutes et la latence ; Free Play ne relit pas le swap.
+   Noter le ping affiché par le jeu au début et à la fin de chaque match.
+   Même manette, même façon de jouer.
 5. Quitter le jeu par le menu de Madeira. Noter l'heure, et si l'app a été fermée par iOS ou si
    le garde-fou a arrêté le jeu.
 
@@ -48,6 +50,11 @@ python3 tools/obelisk/compare-metrics.py .local/mesure-2026-12-02
 ```
 
 Une colonne par passe. Les secondes de chargement sont exclues des colonnes FPS et image.
+
+Ce qu'on cherche : en passe A ou C, des secondes avec `disk_read_mib_s` au-dessus de 0 en même temps que
+`frame_max_ms` au-dessus de 50 (relecture du swap = chute). Le 28/11, le swap avait reçu environ 2,1 Gio pendant le
+chargement de RL ; avec 4 Gio de donneur, tout cela devrait tenir dans le donneur (passe B), donc plus aucune
+relecture disque en match. Hypothèse à vérifier.
 
 ## Ce que contient chaque ligne du CSV
 
