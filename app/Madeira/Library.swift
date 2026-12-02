@@ -761,15 +761,17 @@ struct LibraryEntry: Codable, Identifiable {
         let prefix = documents.appendingPathComponent("wine").path
         return ("C:\\Program Files\\Steam Big Picture", "\(prefix)/drive_c/Program Files/Steam Big Picture")
     }
-    /// Big Picture is unfinished: the button beside Desktop and a Big Picture card in the library
-    /// exist only in a build compiled with the Swift condition MADEIRA_BIG_PICTURE_UI (for example
-    /// xcodebuild SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) MADEIRA_BIG_PICTURE_UI').
-    /// No IPA build sets it, so release IPAs have neither; the launch code is compiled either way.
-#if MADEIRA_BIG_PICTURE_UI
-    static let bigPictureShown = true
-#else
-    static let bigPictureShown = false
-#endif
+    /// Big Picture (from camhoc's 0.2.181, ml2260): a switch in Settings › Appearance instead of the
+    /// compile flag MADEIRA_BIG_PICTURE_UI. On in this build: the Library's bar shows a Big Picture
+    /// button beside "+" and the library lists its card. Off takes both away.
+    static let bigPictureKey = "bigPictureShown"
+    static var bigPictureShown: Bool {
+        UserDefaults.standard.object(forKey: bigPictureKey) as? Bool ?? true
+    }
+    /// The Big Picture entry to open: the saved one if the library has it, else the built-in.
+    @MainActor static func bigPictureTarget(in entries: [LibraryEntry]) -> LibraryEntry {
+        entries.first(where: { $0.bigPicture == true }) ?? .bigPictureEntry
+    }
     /// Whether the library lists this entry: a Big Picture entry only while Big Picture is shown.
     var listedInLibrary: Bool { bigPicture != true || Self.bigPictureShown }
     /// The button is offered when Big Picture's folder has a client, or the Dock's steam.exe
@@ -2787,6 +2789,8 @@ struct LibraryView: View {
     /// and a Settings page are pushed inside their tab, so Back and the edge swipe work, the tab
     /// bar stays, and every tab keeps its own place (ux-review-0044 #1, #2).
     @State private var libraryPath = NavigationPath()
+    /// Settings › Appearance › Steam Big Picture: the Big Picture menu beside "+" in the Library.
+    @AppStorage(LibraryEntry.bigPictureKey) private var bigPictureButton = true
     @State private var storesPath = NavigationPath()
     @State private var downloadsPath = NavigationPath()
     @State private var settingsPath = NavigationPath()
@@ -6917,6 +6921,24 @@ extension LibraryView {
                     }
                     // Add a Game: Apple's "+" in the bar (an action on this screen: Apple rulebook 8.1, 8.23).
                     .toolbar {
+                        // Steam Big Picture beside "+" (Settings › Appearance › Steam Big Picture).
+                        if bigPictureButton {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                // A tap opens the engine choice. Wine Linux is listed but not offered yet: its
+                                // route mounts a game's folder read-only and Valve's client must write its own.
+                                Menu {
+                                    Button { lookPlay(LibraryEntry.bigPictureTarget(in: model.entries)) } label: {
+                                        Label(L("Wine iOS"), systemImage: "iphone")
+                                    }
+                                    Button {} label: {
+                                        Label(L("Wine Linux (not available yet)"), systemImage: "server.rack")
+                                    }
+                                    .disabled(true)
+                                } label: {
+                                    Label(L("Steam Big Picture"), systemImage: "gamecontroller")
+                                }
+                            }
+                        }
                         ToolbarItem(placement: .topBarTrailing) {
                             Button { browser = true } label: { Label(L("Add a Game"), systemImage: "plus") }
                         }

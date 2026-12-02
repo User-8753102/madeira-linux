@@ -150,6 +150,7 @@ struct SettingsPageView: View {
     @AppStorage(NewLook.zoomHapticsKey) private var zoomHaptics = true
     /// Appearance › Console look (FluxLook.swift).
     @AppStorage(FluxLook.key) private var consoleLook = true
+    @AppStorage(LibraryEntry.bigPictureKey) private var bigPictureShown = true
     @AppStorage(NewLook.coverWidthKey) private var coverWidth: Double = 104
     @AppStorage(StockApple.artKey) private var artBehind = true
     @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
@@ -271,6 +272,13 @@ struct SettingsPageView: View {
     }
 
     @ViewBuilder private var appearance: some View {
+        // Steam Big Picture (camhoc's 0.2.181, ml2260): the Library's button beside "+" and its card.
+        Section {
+            Toggle("Steam Big Picture", isOn: $bigPictureShown)
+                .padItem("ap-big-picture", cornerRadius: 12) { bigPictureShown.toggle() }
+        } footer: {
+            Text("Shows a Steam Big Picture button beside + in the Library. It runs Valve's Steam client in a Wine window (Wine iOS, through Madeira Dock's Steam components). Experimental: it can be slow or hang.")
+        }
         // The Library as a rail of covers and the picked game over the whole page (FluxLook.swift).
         // env.MADEIRA_FLUX_LOOK = 0 takes the look and this row away.
         if FluxLook.allowed {
