@@ -2964,6 +2964,7 @@ struct ContentView: View {
     /// guest, its own Linux prefix is used, and it starts with its anti-cheat
     /// (LibraryEntry.wineLinuxEpicProgram). Only Epic games for now.
     private func startWineLinuxEntry(_ entry: LibraryEntry) {
+        if entry.bigPicture == true { startWineLinuxBigPicture(entry); return }
         if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
         if entry.eaOfferID != nil { startWineLinuxEAEntry(entry); return }
         guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
@@ -2991,6 +2992,26 @@ struct ContentView: View {
             game.arguments = []
             if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
         }
+    }
+
+    /// Test: Steam Big Picture under Wine Linux. Big Picture's own Steam folder (seeded from the Dock's
+    /// steam.exe as for Wine iOS) is mounted read-write at /opt/game, in its own Linux prefix.
+    private func startWineLinuxBigPicture(_ entry: LibraryEntry) {
+        guard LibraryEntry.writeBigPictureBatch(), let folder = LibraryEntry.bigPictureFolder else {
+            library.error = "No Steam client for Big Picture: prepare Madeira Dock's Steam components first."; return
+        }
+        let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+        var game = ObeliskLinuxGame(
+            key: "steam-big-picture", title: entry.title,
+            folder: URL(fileURLWithPath: folder.unix, isDirectory: true), program: "steam.exe",
+            arguments: ["-bigpicture", "-no-cef-sandbox", "-cef-disable-gpu", "-console", "-nocrashmonitor"],
+            width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+            arenaMB: 1024)
+        game.writable = true
+        if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+        logStore.log("[obelisk-linux] play big-picture folder=\(folder.windows) (read-write)")
+        ObeliskLinuxSession.shared.startGame(game, entry: entry)
+        if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
     }
 
     /// Local test build: a game added by hand under Wine Linux. Its top folder under drive_c is

@@ -516,6 +516,9 @@ struct ObeliskLinuxGame {
     var registry: String? = nil
     var licenseFolder: URL? = nil
     var driveCLink: String? = nil
+    /// Steam Big Picture test: Valve's client writes into its own folder, so /opt/game is mounted
+    /// read-write for it. Every other game keeps the read-only mount.
+    var writable = false
 }
 
 extension ObeliskLinuxSession {
@@ -855,7 +858,7 @@ extension ObeliskLinuxSession {
                 for path in [wine.path, home.path, game.folder.path, socketDirectory] where path.contains(";") || path.contains("=") {
                     throw Failure.message("A Linux mount path contains a separator: \(path)")
                 }
-                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path):ro;/run/obelisk=\(socketDirectory)", 1)
+                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path)\(game.writable ? "" : ":ro");/run/obelisk=\(socketDirectory)", 1)
                 Self.applyGameEnvironment()
                 setenv("FEXDARWIN_TRACE", "0", 1)
 

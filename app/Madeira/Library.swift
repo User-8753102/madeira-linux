@@ -738,6 +738,13 @@ struct LibraryEntry: Codable, Identifiable {
         entry.id = bigPictureID; entry.bigPicture = true; entry.graphicsAPI = "Steam"; entry.launchMode = "desktop"
         return entry
     }
+    /// The same Big Picture under Wine Linux (test): its own entry, so its engine and settings stay apart.
+    static let bigPictureLinuxID = UUID(uuidString: "5A0B2C44-9C1E-4D0F-8F2A-7B3E6D1C9A11")!
+    static var bigPictureLinuxEntry: LibraryEntry {
+        var entry = bigPictureEntry
+        entry.id = bigPictureLinuxID; entry.title = "Big Picture (Wine Linux)"; entry.engine = "linux"
+        return entry
+    }
     /// Madeira Dock's Steam folder inside the prefix (Windows path, Unix path), when its
     /// steam.exe is there. Its component set is PINNED (SteamRuntime: steamclient64.dll must be
     /// the build the Dock host supports), so the client UI must never run from it: steam.exe
@@ -6925,16 +6932,14 @@ extension LibraryView {
                         // Steam Big Picture beside "+" (Settings › Appearance › Steam Big Picture).
                         if bigPictureButton {
                             ToolbarItem(placement: .topBarTrailing) {
-                                // A tap opens the engine choice. Wine Linux is listed but not offered yet: its
-                                // route mounts a game's folder read-only and Valve's client must write its own.
+                                // A tap opens the engine choice: Wine iOS, or Wine Linux (test, its folder mounted read-write).
                                 Menu {
                                     Button { lookPlay(LibraryEntry.bigPictureTarget(in: model.entries)) } label: {
                                         Label(L("Wine iOS"), systemImage: "iphone")
                                     }
-                                    Button {} label: {
-                                        Label(L("Wine Linux (not available yet)"), systemImage: "server.rack")
+                                    Button { lookPlay(LibraryEntry.bigPictureLinuxEntry) } label: {
+                                        Label(L("Wine Linux (test)"), systemImage: "server.rack")
                                     }
-                                    .disabled(true)
                                 } label: {
                                     Label(L("Steam Big Picture"), systemImage: "gamecontroller")
                                 }
