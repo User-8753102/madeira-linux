@@ -42,6 +42,7 @@ final class ObeliskLinuxSession: ObservableObject {
     private var gameKey: String?
     private var logURL: URL?
     private var timer: Timer?
+    private var metrics: ObeliskLinuxMetrics?
     private var loadingProgress = LinuxLaunchProgress()
     private var loadingLog: FileHandle?
     var loadingDescription: String { loadingProgress.current.label }
@@ -285,6 +286,7 @@ final class ObeliskLinuxSession: ObservableObject {
                 DispatchQueue.main.async {
                     self.running = false
                     self.timer?.invalidate(); self.timer = nil
+                    self.metrics?.stop(); self.metrics = nil
                     self.status = error.localizedDescription + " Restart Madeira before another session."
                     self.refreshOutput()
                     self.writeResult(exitCode: nil, verified: false)
@@ -298,6 +300,7 @@ final class ObeliskLinuxSession: ObservableObject {
         try? loadingLog?.close(); loadingLog = nil
         running = false
         timer?.invalidate(); timer = nil
+        metrics?.stop(); metrics = nil
         refreshOutput()
         let passed = code == 0 && (mode == .diagnostic ? commandMarkersFound() : windowsCreated > 0 && presentations > 0)
         if mode == .game { showDesktop = false }
@@ -557,6 +560,7 @@ extension ObeliskLinuxSession {
     set -u
     args_file=/home/user/.obelisk-args
     stop_file=/home/user/.obelisk-stop
+    guard_file=/home/user/.obelisk-memory-guard
     exe=$1
     [ -f "$args_file" ] || { echo "[linux-game] arguments missing" >&2; exit 2; }
     set --
@@ -618,7 +622,12 @@ extension ObeliskLinuxSession {
             echo "[linux-game] launcher ended, status $status; waiting for the stop request" >&2
         fi
         if [ -e "$stop_file" ]; then /opt/wine/bin/wineserver -k; break; fi
-        sleep 15
+        # Memory guard (2 Dec 2026): the app saw too little room left before iOS's limit.
+        if [ -e "$guard_file" ]; then
+            echo "[linux-game] memory guard: stopping the game before iOS stops Madeira" >&2
+            /opt/wine/bin/wineserver -k; status=${status:-137}; break
+        fi
+        sleep 1
     done
     exit "${status:-0}"
     """
@@ -843,6 +852,7 @@ extension ObeliskLinuxSession {
                 try Self.launchScript.write(to: script, atomically: true, encoding: .utf8)
                 chmod(script.path, 0o755)
                 try? fm.removeItem(at: home.appendingPathComponent(".obelisk-stop"))
+                try? fm.removeItem(at: home.appendingPathComponent(".obelisk-memory-guard"))
                 try Self.writeArguments(arguments, to: home.appendingPathComponent(".obelisk-args"))
                 try Self.writeGuestExtras(game, home: home)
                 let logs = LibraryModel.documents.appendingPathComponent("logs", isDirectory: true)
@@ -898,6 +908,26 @@ extension ObeliskLinuxSession {
                     unsetenv("LKD_SWAP_DONOR")
                 }
                 LogStore.shared.log("[obelisk-linux] game=\(game.key) arena=\(game.arenaMB)MB swap=\(swap.mebibytes)MiB donor=\(donorBytes >> 20)MiB ram_budget=4500MiB starting")
+                let guardMiB = LinuxMemoryGuardSettings.selected()
+                let metricsURL = log.deletingPathExtension().appendingPathExtension("metrics.csv")
+                let info = Bundle.main.infoDictionary ?? [:]
+                let header = [
+                    "Madeira \(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?")) mesure donneur/swap",
+                    "game=\(game.key) engine_log=\(log.lastPathComponent) started=\(ISO8601DateFormatter().string(from: Date()))",
+                    "swap_mib=\(swap.mebibytes) donor_requested_mib=\(donorMiB) donor_granted_mib=\(donorBytes >> 20) ram_budget_mib=4500 memory_guard_mib=\(guardMiB) arena_mib=\(game.arenaMB)",
+                ]
+                DispatchQueue.main.sync {
+                    self.metrics = ObeliskLinuxMetrics(url: metricsURL, header: header, guardMiB: guardMiB, onGuard: { available in
+                        FileManager.default.createFile(atPath: home.appendingPathComponent(".obelisk-memory-guard").path, contents: nil)
+                        LogStore.shared.log("[obelisk-linux] memory guard: \(available >> 20) MiB left before iOS's limit (margin \(guardMiB) MiB): stopping the game", level: .error)
+                        DispatchQueue.main.async { self.status = "Memory guard: stopping \(self.gameTitle) before iOS closes Madeira…" }
+                    }) {
+                        let times = self.frameTimes(windowMs: 1000, capacity: 2048)
+                        return (self.gameFrames, times.intervals, times.sinceLast, self.loadingProgress.current.key)
+                    }
+                    if self.metrics == nil { LogStore.shared.log("[obelisk-linux] metrics file could not be opened", level: .error) }
+                    else { LogStore.shared.log("[obelisk-linux] metrics: \(metricsURL.lastPathComponent), 1 row/s, memory guard \(guardMiB) MiB") }
+                }
                 let argv = ["/bin/sh", "/home/user/.obelisk-launch", "/opt/game/" + game.program]
                 let strings = argv.map { strdup($0)! }
                 defer { strings.forEach { free($0) } }
@@ -1138,6 +1168,7 @@ struct ObeliskLinuxSettingsSection: View {
     @State private var removeError: String?
     @AppStorage(LinuxSwapSettings.key) private var swapGiB = LinuxSwapPolicy.defaultGiB
     @AppStorage(LinuxDonorSettings.key) private var donorGiB = 0
+    @AppStorage(LinuxMemoryGuardSettings.key) private var guardMiB = LinuxMemoryGuardSettings.defaultMiB
     @State private var freeStorage: Int64?
 
     /// The runtime's version (runtime.json copied with the rootfs) and copy date (state file).
@@ -1167,6 +1198,13 @@ struct ObeliskLinuxSettingsSection: View {
                 }
             }.disabled(session.running || session.requiresRestart)
             Text("Memory a Madeira extension gives the game before the swap file, at RAM speed and outside the app's memory limit (Madeira's donor pool). It uses the phone's free RAM: for 12 GB iPhones. With Swap Off it replaces the swap file; what it cannot cover stays in RAM.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("Memory guard", selection: $guardMiB) {
+                ForEach(LinuxMemoryGuardSettings.choices, id: \.self) { size in
+                    Text(size == 0 ? "Off" : "\(size) MB left").tag(size)
+                }
+            }.disabled(session.running || session.requiresRestart)
+            Text("When the room left before iOS's memory limit for Madeira falls under this margin, Madeira stops the game so that the game ends instead of iOS closing the app. Donated memory and swap do not count toward that limit. Off: iOS's limit only.")
                 .font(.caption).foregroundStyle(.secondary)
             if let removeError { Text(removeError).font(.caption).foregroundStyle(.red) }
             if let text = runtime.status { Text(text).font(.caption) }

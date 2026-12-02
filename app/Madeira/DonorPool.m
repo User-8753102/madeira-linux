@@ -157,3 +157,90 @@ static long MadeiraDonorPoolCollect(long megabytes, int purgeable, int (*add)(un
     if (added && add == madeira_donor_pool_add) MPStartPressureSource();
     return added * 512;
 }
+
+// ---- Measurement build (2 Dec 2026): 1 Hz memory sample for Wine Linux (ObeliskLinuxMetrics) ----
+// Read only: nothing here changes the guest, LKD or the game. LKD's counters (donor pool use,
+// swap file size on disk) are internal symbols of ObeliskCore; they are found by name in the
+// framework's own symbol table, and left at 0 if the framework does not have them.
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <os/proc.h>
+#include <sys/resource.h>
+#include <string.h>
+#include <unistd.h>
+#include "ObeliskLinuxMetrics.h"
+
+int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+
+static void *ObeliskCoreLocalSymbol(const char *name) {
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n; ++i) {
+        const char *path = _dyld_get_image_name(i);
+        const char *tail = "/ObeliskCore.framework/ObeliskCore";
+        size_t lp = path ? strlen(path) : 0, lt = strlen(tail);
+        if (lp < lt || strcmp(path + lp - lt, tail)) continue;
+        const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        if (!header || header->magic != MH_MAGIC_64) return NULL;
+        const struct load_command *lc = (const struct load_command *)(header + 1);
+        const struct segment_command_64 *linkedit = NULL;
+        const struct symtab_command *symtab = NULL;
+        for (uint32_t c = 0; c < header->ncmds; ++c, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+            if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT))
+                linkedit = (const struct segment_command_64 *)lc;
+            else if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
+        }
+        if (!linkedit || !symtab) return NULL;
+        const char *base = (const char *)(linkedit->vmaddr + slide - linkedit->fileoff);
+        const struct nlist_64 *syms = (const struct nlist_64 *)(base + symtab->symoff);
+        const char *strings = base + symtab->stroff;
+        for (uint32_t s = 0; s < symtab->nsyms; ++s) {
+            if ((syms[s].n_type & N_STAB) || (syms[s].n_type & N_TYPE) != N_SECT) continue;
+            if (syms[s].n_un.n_strx < symtab->strsize && !strcmp(strings + syms[s].n_un.n_strx, name))
+                return (void *)(uintptr_t)(syms[s].n_value + slide);
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+void ObeliskLinuxMetricsSample(struct ObeliskLinuxMetricsData *out) {
+    memset(out, 0, sizeof *out);
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t vmc = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vmc) == KERN_SUCCESS) {
+        out->phys_footprint = vm.phys_footprint;
+        out->resident = vm.resident_size;
+        out->compressed = vm.compressed;
+    }
+    out->available = os_proc_available_memory();
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t vsc = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    host_page_size(mach_host_self(), &page);
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &vsc) == KERN_SUCCESS) {
+        out->free_bytes = (uint64_t)vs.free_count * page;
+        out->speculative_bytes = (uint64_t)vs.speculative_count * page;
+        out->inactive_bytes = (uint64_t)vs.inactive_count * page;
+        out->compressor_bytes = (uint64_t)vs.compressor_page_count * page;
+        out->compressions = vs.compressions;
+        out->decompressions = vs.decompressions;
+    }
+    struct rusage_info_v4 ru;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru) == 0) {
+        out->disk_read = ru.ri_diskio_bytesread;
+        out->disk_written = ru.ri_diskio_byteswritten;
+        out->pageins = ru.ri_pageins;
+    }
+    static dispatch_once_t once;
+    static void (*donorStat)(uint64_t *, uint64_t *, uint64_t *);
+    static int (*swapStat)(uint64_t *);
+    dispatch_once(&once, ^{
+        donorStat = (void (*)(uint64_t *, uint64_t *, uint64_t *))ObeliskCoreLocalSymbol("_lkd_swap_donor_stat");
+        swapStat = (int (*)(uint64_t *))ObeliskCoreLocalSymbol("_mm_swap_stat");
+    });
+    out->lkd_counters = (donorStat ? 1 : 0) | (swapStat ? 2 : 0);
+    if (donorStat) donorStat(&out->donor_used, &out->donor_peak, &out->donor_total);
+    if (swapStat && swapStat(&out->swap_disk) != 0) out->swap_disk = 0;
+}

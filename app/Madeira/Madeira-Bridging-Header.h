@@ -122,3 +122,4 @@ const char *madeira_phone_pointer_status(void);
 /* DonorPool.m: donated regions mapped together for Wine Linux's swap tier (LKD_SWAP_DONOR).
  * Returns the bytes mapped at *base, or 0. Blocks up to ~15 s. */
 unsigned long long ObeliskLinuxDonorStart(long megabytes, unsigned long long *base);
+#include "ObeliskLinuxMetrics.h"
