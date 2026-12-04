@@ -5373,9 +5373,10 @@ extension ControlAction {
     }
 }
 
-/// The steering wheel control's face: a rim, three spokes and a hub, plus a
-/// marker at the top of the rim so the turn reads at a glance. The whole wheel
-/// rotates with the turn; full lock is SteeringWheel.lockDegrees either way.
+/// The steering wheel control's face: rim, three spokes and hub drawn as ONE
+/// piece (one shape, one fill), so the overlaps do not stack into seams; plus
+/// the orange marker at the top of the rim so the turn reads at a glance. The
+/// whole wheel rotates with the turn; full lock is SteeringWheel.lockDegrees.
 struct SteeringWheelFace: View {
     let turn: Double
     let held: Bool
@@ -5385,24 +5386,14 @@ struct SteeringWheelFace: View {
         let d = diameter
         let rimWidth = d * 0.085
         let rimRadius = d / 2 - d * 0.07 - rimWidth / 2
-        let spokeLength = rimRadius
         ZStack {
-            Circle()
-                .stroke(.white.opacity(held ? 0.95 : 0.75), lineWidth: rimWidth)
-                .frame(width: rimRadius * 2, height: rimRadius * 2)
-            ForEach([90.0, 180.0, 270.0], id: \.self) { angle in
-                Capsule()
-                    .fill(.white.opacity(held ? 0.75 : 0.55))
-                    .frame(width: d * 0.075, height: spokeLength)
-                    .offset(y: -spokeLength / 2)
-                    .rotationEffect(.degrees(angle))
-            }
-            Circle()
-                .fill(.white.opacity(held ? 0.9 : 0.7))
-                .frame(width: d * 0.24, height: d * 0.24)
-            Circle()
-                .stroke(.black.opacity(0.25), lineWidth: 1)
-                .frame(width: d * 0.24, height: d * 0.24)
+            // One fill for the whole piece; a light top-to-bottom sheen keeps the
+            // liquid look without separating the parts.
+            SteeringWheelShape(rimRadius: rimRadius, rimWidth: rimWidth,
+                               spokeWidth: d * 0.07, hubRadius: d * 0.115)
+                .fill(LinearGradient(colors: [.white.opacity(held ? 0.97 : 0.82),
+                                              .white.opacity(held ? 0.80 : 0.58)],
+                                     startPoint: .top, endPoint: .bottom))
             Capsule()
                 .fill(Color(red: 0.96, green: 0.55, blue: 0.16))
                 .frame(width: rimWidth * 0.9, height: rimWidth * 1.7)
@@ -5410,6 +5401,29 @@ struct SteeringWheelFace: View {
         }
         .frame(width: d, height: d)
         .rotationEffect(.degrees(turn * SteeringWheel.lockDegrees))
+    }
+}
+
+/// The wheel as a single outline: the union of the rim ring, the hub and the
+/// left, right and bottom spokes.
+struct SteeringWheelShape: Shape {
+    let rimRadius: CGFloat, rimWidth: CGFloat, spokeWidth: CGFloat, hubRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let outer = rimRadius + rimWidth / 2, inner = rimRadius - rimWidth / 2
+        var ring = Path()
+        ring.addEllipse(in: CGRect(x: c.x - outer, y: c.y - outer, width: outer * 2, height: outer * 2))
+        ring.addEllipse(in: CGRect(x: c.x - inner, y: c.y - inner, width: inner * 2, height: inner * 2))
+        var inside = Path()
+        inside.addEllipse(in: CGRect(x: c.x - hubRadius, y: c.y - hubRadius, width: hubRadius * 2, height: hubRadius * 2))
+        // Spokes run from the centre to the middle of the rim: left, right, down.
+        let w = spokeWidth
+        inside.addRect(CGRect(x: c.x - rimRadius, y: c.y - w / 2, width: rimRadius * 2, height: w))
+        inside.addRect(CGRect(x: c.x - w / 2, y: c.y, width: w, height: rimRadius))
+        let wheel = ring.cgPath.normalized(using: .evenOdd)
+            .union(inside.cgPath.normalized(using: .winding), using: .winding)
+        return Path(wheel)
     }
 }
 
