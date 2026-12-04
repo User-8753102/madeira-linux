@@ -1,0 +1,1836 @@
+From 73b09391e489195677285e57b8ebb43e5cec3095 Mon Sep 17 00:00:00 2001
+From: George Karangioules <203960550+gkaragioul@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 18:59:15 +0200
+Subject: [PATCH 03/12] lkd: Implement System V semaphores, which Valve's Linux
+ steamclient builds its thread sync objects on. (#18)
+
+Valve's Linux steamclient (tier0 threadtools.cpp) creates thread synchronisation objects with semget and waits on
+them with semop. LKD answered ENOSYS, steamclient asserted "Function not implemented", then "Thread synchronization
+object is unuseable", and a Steam game that listed servers stopped drawing: Killing Floor (1250) froze on the
+server browser's refresh under the Linux engine. The same assertion fires once at every start.
+
+src/sig/sem.c models ipc/sem.c of Linux 6.12: semget, semop, semtimedop and semctl (IPC_STAT, IPC_SET, IPC_RMID,
+IPC_INFO, SEM_INFO, SEM_STAT, SEM_STAT_ANY, GETVAL, SETVAL, GETALL, SETALL, GETPID, GETNCNT, GETZCNT) with Linux's
+errors and their order. The sets live in sem.shm of the family directory, like ntsync.shm, so every process of the
+family shares them, and one spin lock guards it. Operations apply in order or not at all (perform_atomic_semop_slow).
+A blocked operation queues and sleeps on a shared sleeper of futex.c; whoever changes a value performs the queued
+operations that can complete, oldest first, and wakes them (update_queue), so a waiter keeps its turn, also after a
+stray wake. IPC_RMID ends waits with EIDRM, a signal with EINTR (semop is never restarted), a timeout with EAGAIN.
+The family can queue 4096 operations, each holding 8 sembufs inline and taking longer ones from a shared pool.
+
+SEM_UNDO records belong to a guest process and a set and are applied at the process's exit, capped to [0, SEMVMX]. A
+host process killed outright (SIGKILL, a crash, a force stop) runs no exit hook, so its records are applied as soon as
+its death is seen: when an operation on the set would block, every 250 ms by one waiter of the set, and when the
+record pool is full. A zombie counts as dead (proc_pidinfo answers ESRCH for it, kill(pid, 0) does not), since the
+parent that would reap it may be the blocked process. A waiter whose host process died is dropped instead of served.
+
+The semaphore calls get an owner (sig) in OWNERS.md. The family directory sweep and the stale directory collector
+treat every "*.shm" file as a family file: ntsync.shm was in neither list, so every family that opened /dev/ntsync
+left its directory behind for ever (124 lkdfam directories, 608 MB in $TMPDIR on one Mac). semtimedop reads its
+timeout with rt_sigtimedwait's reader, whose cap on tv_sec now keeps the nanosecond count within int64.
+
+test_sig_sem: 210 assertions in 9 cases, among them a waiter served 0.22 s after the SEM_UNDO holder's host is killed
+and left a zombie, 288 waiters and a wait of 500 operations. check.sh: 45 programs pass; test_fs_glibc skips without a
+glibc sysroot. A glibc program under fexdarwin-run (named set, a thread woken by a post, IPC_NOWAIT, semtimedop's
+timeout, SEM_UNDO at a forked child's exit, a parent/child hand-off) passed 12/12 on the first version; with
+v26.3.0-24's engine every call fails with ENOSYS.
+
+(cherry picked from commit 71e125af9ea37f85834495eb4a5d82fb40895cc2)
+---
+ lkd/OWNERS.md            |   4 +-
+ lkd/docs/status/sig.md   |  16 +-
+ lkd/src/include/famsvc.h |   6 +-
+ lkd/src/sig/famsvc.c     |  60 +--
+ lkd/src/sig/futex.c      |   2 +
+ lkd/src/sig/sem.c        | 891 +++++++++++++++++++++++++++++++++++++++
+ lkd/src/sig/sig_priv.h   |  10 +
+ lkd/src/sig/state.c      |   3 +
+ lkd/src/sig/syscalls.c   |   6 +-
+ lkd/tests/test_sig_sem.c | 589 ++++++++++++++++++++++++++
+ 10 files changed, 1547 insertions(+), 40 deletions(-)
+ create mode 100644 lkd/src/sig/sem.c
+ create mode 100644 lkd/tests/test_sig_sem.c
+
+diff --git a/lkd/OWNERS.md b/lkd/OWNERS.md
+index e0ba46d..a3f9ad2 100644
+--- a/lkd/OWNERS.md
++++ b/lkd/OWNERS.md
+@@ -11,12 +11,12 @@ core: restart_syscall
+ mm: brk mmap munmap mprotect mremap madvise mincore msync mlock mlock2 munlock mlockall munlockall shmget shmat shmdt shmctl process_vm_readv process_vm_writev process_madvise membarrier pkey_mprotect pkey_alloc pkey_free mbind set_mempolicy get_mempolicy migrate_pages move_pages set_mempolicy_home_node map_shadow_stack mseal remap_file_pages
+ fs: open openat openat2 creat close close_range read write readv writev pread64 pwrite64 preadv pwritev preadv2 pwritev2 lseek stat fstat lstat newfstatat statx statfs fstatfs ustat access faccessat faccessat2 readlink readlinkat getcwd chdir fchdir chroot rename renameat renameat2 mkdir mkdirat rmdir unlink unlinkat link linkat symlink symlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat umask truncate ftruncate fallocate fsync fdatasync sync syncfs getdents getdents64 dup dup2 dup3 fcntl flock ioctl pipe pipe2 utime utimes utimensat futimesat sendfile copy_file_range splice tee vmsplice memfd_create mknod mknodat setxattr lsetxattr fsetxattr getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr fadvise64 readahead sync_file_range name_to_handle_at open_by_handle_at
+ task: getpid gettid getppid getpgid getpgrp setpgid getsid setsid getuid geteuid getgid getegid getresuid getresgid setuid setgid setresuid setresgid setreuid setregid setfsuid setfsgid getgroups setgroups capget capset prctl arch_prctl personality uname sethostname setdomainname getrlimit setrlimit prlimit64 getrusage times sysinfo sched_getaffinity sched_setaffinity sched_yield sched_getscheduler sched_setscheduler sched_getparam sched_setparam sched_get_priority_max sched_get_priority_min sched_rr_get_interval sched_setattr sched_getattr getpriority setpriority getcpu getrandom clock_gettime clock_getres clock_nanosleep nanosleep gettimeofday time settimeofday clock_settime adjtimex clock_adjtime getitimer setitimer alarm timer_create timer_settime timer_gettime timer_getoverrun timer_delete clone clone3 fork vfork execve execveat wait4 waitid exit exit_group set_tid_address set_robust_list get_robust_list rseq seccomp ioprio_get ioprio_set unshare setns pidfd_open modify_ldt iopl ioperm
+-sig: rt_sigaction rt_sigprocmask rt_sigreturn rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigsuspend rt_tgsigqueueinfo sigaltstack kill tkill tgkill pause signalfd signalfd4 futex futex_waitv futex_wake futex_wait futex_requeue pidfd_send_signal
++sig: rt_sigaction rt_sigprocmask rt_sigreturn rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigsuspend rt_tgsigqueueinfo sigaltstack kill tkill tgkill pause signalfd signalfd4 futex futex_waitv futex_wake futex_wait futex_requeue pidfd_send_signal semget semop semtimedop semctl
+ net: socket socketpair bind listen accept accept4 connect getsockname getpeername sendto recvfrom sendmsg recvmsg sendmmsg recvmmsg shutdown setsockopt getsockopt poll ppoll select pselect6 epoll_create epoll_create1 epoll_ctl epoll_wait epoll_pwait epoll_pwait2 epoll_ctl_old epoll_wait_old eventfd eventfd2 timerfd_create timerfd_settime timerfd_gettime inotify_init inotify_init1 inotify_add_watch inotify_rm_watch
+ ptrace: ptrace
+ <!-- owners:end -->
+ 
+-The 84 unassigned syscalls (`python3 tools/owners_check.py --list-unowned`) answer `-ENOSYS` in a visible and counted way (`LKD_LOG_ENOSYS=1` names them at the first occurrence). They are mostly privileged kernel calls (`mount`, `umount2`, `pivot_root`, `swapon`, `reboot`, `init_module`, `bpf`, `perf_event_open`, `fanotify_init`...) for which Linux answers `-EPERM` to a user without the capability, System V message queue and semaphore IPC (`msg*`, `sem*`), `io_uring_*` and `io_*` (AIO), `mq_*`, `userfaultfd`, `landlock_*`. The project lead decides, with evidence in hand (ENOSYS counters from a real launch), which ones get an owner; an honest `-EPERM` for a non-root user is the planned answer for privileged calls.
++The 80 unassigned syscalls (`python3 tools/owners_check.py --list-unowned`) answer `-ENOSYS` in a visible and counted way (`LKD_LOG_ENOSYS=1` names them at the first occurrence). They are mostly privileged kernel calls (`mount`, `umount2`, `pivot_root`, `swapon`, `reboot`, `init_module`, `bpf`, `perf_event_open`, `fanotify_init`...) for which Linux answers `-EPERM` to a user without the capability, System V message queues (`msg*`), `io_uring_*` and `io_*` (AIO), `mq_*`, `userfaultfd`, `landlock_*`. The project lead decides, with evidence in hand (ENOSYS counters from a real launch), which ones get an owner; an honest `-EPERM` for a non-root user is the planned answer for privileged calls.
+ 
+ `procfs` has no syscall: it serves `/proc`, `/dev` and `/sys` through the virtual mount interface of `vfs.h`.
+ 
+diff --git a/lkd/docs/status/sig.md b/lkd/docs/status/sig.md
+index eb94ad2..bdfe1d1 100644
+--- a/lkd/docs/status/sig.md
++++ b/lkd/docs/status/sig.md
+@@ -14,28 +14,31 @@ Date: 2026-10-02. Milestones 1 to 3 reached: signals, futex, signalfd, family IP
+ | `src/sig/syscalls.c` | signal system calls |
+ | `src/sig/signalfd.c` | signalfd objects (fd.h), readability through a notification pipe |
+ | `src/sig/futex.c` | futex, futex_waitv, futex2, PI, robust lists, private table and shared table |
++| `src/sig/sem.c` | System V semaphores (semget, semop, semtimedop, semctl) in the family file `sem.shm`: queue served oldest first, SEM_UNDO applied at process exit or once the death of a killed host process is seen, waits on the shared sleepers of futex.c |
+ | `src/sig/famsvc.c`, `src/include/famsvc.h` | family IPC service (decision of the project lead), announced in `docs/requests/sig-famsvc.md` |
+ | `src/sig/NOTICE` | no code imported from HyperLinux |
+ 
+-## Registered system calls (21)
++## Registered system calls (25)
+ 
+-rt_sigaction, rt_sigprocmask, rt_sigreturn, rt_sigpending, rt_sigtimedwait, rt_sigqueueinfo, rt_sigsuspend, rt_tgsigqueueinfo, sigaltstack, kill, tkill, tgkill, pause, signalfd, signalfd4, pidfd_send_signal, futex, futex_waitv, futex_wake, futex_wait, futex_requeue. All those of `OWNERS.md` for sig.
++rt_sigaction, rt_sigprocmask, rt_sigreturn, rt_sigpending, rt_sigtimedwait, rt_sigqueueinfo, rt_sigsuspend, rt_tgsigqueueinfo, sigaltstack, kill, tkill, tgkill, pause, signalfd, signalfd4, pidfd_send_signal, futex, futex_waitv, futex_wake, futex_wait, futex_requeue, semget, semop, semtimedop, semctl. All those of `OWNERS.md` for sig.
+ 
+ ## Tests (MEASURED, `tools/runtest.sh`)
+ 
+ | Program | Assertions | Cases | Content |
+ | --- | --- | --- | --- |
+-| `test_sig_basic` | 385 | 26 | rt_sigaction (UAPI flags, KILL/STOP), masks, delivery and frame (SI_USER, old/new masks, NODEFER, RESETHAND), ignored signals, coalescing and FIFO real-time queue, sigqueueinfo EPERM, arguments of kill/tkill/tgkill, permissions (uid, suid, SIGCONT same session, CAP_KILL), thread choice, restart rules, faults (si_code, si_addr, SI_KERNEL, force_sig on a blocked or ignored action, core status), group fatal signal, sigaltstack (ENOMEM, EINVAL, EPERM, SS_ONSTACK, SA_ONSTACK, SS_AUTODISARM, restore), frame failure then SIGSEGV, blocking rt_sigtimedwait, rt_sigsuspend, pause, group stop and resume, SIGCHLD (NOCLDSTOP, NOCLDWAIT, SIG_IGN), group kill, signalfd, exec, re-exec export/import, trace line of the fatal signal (absent without `LKD_TRACE`) |
++| `test_sig_basic` | 414 | 27 | rt_sigaction (UAPI flags, KILL/STOP), masks, delivery and frame (SI_USER, old/new masks, NODEFER, RESETHAND), ignored signals, coalescing and FIFO real-time queue, sigqueueinfo EPERM, arguments of kill/tkill/tgkill, permissions (uid, suid, SIGCONT same session, CAP_KILL), thread choice, restart rules, faults (si_code, si_addr, SI_KERNEL, force_sig on a blocked or ignored action, core status), group fatal signal, sigaltstack (ENOMEM, EINVAL, EPERM, SS_ONSTACK, SA_ONSTACK, SS_AUTODISARM, restore), frame failure then SIGSEGV, blocking rt_sigtimedwait, rt_sigsuspend, pause, group stop and resume, SIGCHLD (NOCLDSTOP, NOCLDWAIT, SIG_IGN), group kill, signalfd, exec, re-exec export/import, trace line of the fatal signal (absent without `LKD_TRACE`) |
+ | `test_sig_more` | 83 | 8 | SIGKILL during a stop, tgkill(SIGKILL) kills the group, SIGPIPE, RLIMIT_SIGPENDING limit (EAGAIN, silent loss), cloning of the actions (CLONE_SIGHAND, CLONE_CLEAR_SIGHAND), retarget on blocking and on thread exit, state of the child of a real fork, 4 concurrent senders x 500 real-time signals (none lost, FIFO per sender), path of w15 (`lkd_task_create_main`, `rt_sigaction`, real `clone` of the task module, `tgkill`, delivery on the new thread) |
+-| `test_sig_futex` | 147 | 13 | WAIT errors, WAIT/WAKE with 8 threads (nr = 0 wakes one), bitset, absolute MONOTONIC and REALTIME timeouts, REQUEUE and CMP_REQUEUE, WAKE_OP (5 operations, OPARG_SHIFT, ENOSYS), PI protocol (EDEADLK, EWOULDBLOCK, EPERM, ownership handoff, ESRCH, timeout, OWNER_DIED), interruption by a signal (ERESTARTSYS, ERESTART_RESTARTBLOCK and restart_syscall up to the original deadline), futex_waitv, futex2 calls, robust list (OWNER_DIED, list_op_pending, bounded cycle), futex mutex with 16 threads, futex shared between two processes (fork), shared PI |
++| `test_sig_futex` | 152 | 13 | WAIT errors, WAIT/WAKE with 8 threads (nr = 0 wakes one), bitset, absolute MONOTONIC and REALTIME timeouts, REQUEUE and CMP_REQUEUE, WAKE_OP (5 operations, OPARG_SHIFT, ENOSYS), PI protocol (EDEADLK, EWOULDBLOCK, EPERM, ownership handoff, ESRCH, timeout, OWNER_DIED), interruption by a signal (ERESTARTSYS, ERESTART_RESTARTBLOCK and restart_syscall up to the original deadline), futex_waitv, futex2 calls, robust list (OWNER_DIED, list_op_pending, bounded cycle), futex mutex with 16 threads, futex shared between two processes (fork), shared PI |
++| `test_sig_sem` | 210 | 9 | semget (EINVAL, ENOENT, EEXIST, sem_more_checks, EACCES, IPC_SET, IPC_SET with an invalid uid or gid, EPERM, a new sequence after IPC_RMID), semop and semtimedop (EINVAL, E2BIG, EFBIG, ERANGE at SEMVMX and for the undo adjustment, IPC_NOWAIT, all or nothing, operations in order, timeout, invalid timespec), SETVAL, SETALL, GETALL, GETPID, queue served oldest first with GETNCNT and GETZCNT, wait-for-zero, check_restart, SETVAL serving the queue, IPC_RMID ending waits (EIDRM), a signal ending a wait (EINTR even with SA_RESTART), SEM_UNDO applied at the exit of a cloned process, SEM_UNDO applied after the holder's host process was killed (a waiter already asleep, the holder a zombie; an IPC_NOWAIT operation after the death), a set shared across a real fork, a dead waiter dropped, 288 waiters, a wait of 500 operations, IPC_INFO, SEM_INFO, SEM_STAT (index above 32767), SEM_STAT_ANY |
+ | `test_sig_famsvc` | 93 | 9 | PING, payloads of 3 and 6 MiB, descriptor passing, caller identity, unknown opcode ENOSYS, nested call refused, ESRCH, timeout then resume, service of the child of a fork, signals child to parent (kill, tgkill) and parent to child, EPERM between processes, adoption of the socket after a real host re-exec (`execl` of the test binary), shutdown and removal of the directory |
+ 
+-Total: 708 assertions, 56 cases, including multi-thread cases (up to 16 threads) and multi-process cases (real fork through `lkd_fork_host`, real exec).
++Total: 952 assertions, 66 cases, including multi-thread cases (up to 288 waiting threads) and multi-process cases (real fork through `lkd_fork_host`, real exec).
+ 
+ ## Measurements (MEASURED, M5 Max, macOS 27)
+ 
+ - famsvc, 4-byte PING, 2000 calls: to another process p50 8.4 to 10.4 us, p99 22 to 32 us; to itself p50 8.4 to 12.7 us. First version with `poll`: p50 19 us; switch to kqueue on the service side and blocking sockets with `SO_RCVTIMEO` on the client side.
+ - Futex wait on a shared key interrupted by a signal sent at 20 ms: return at 22.5 to 25 ms (the direct ring avoids the 50 ms slice).
++- semop wait interrupted by a signal sent at 20 ms: return at 21 to 25 ms. A waiter on a SEM_UNDO lock whose holder's host process is killed: served 216 to 220 ms after the kill (a waiter looks for dead holders every 250 ms). Hand-off through a set, parent to child and back: 40 us (unit test), 58 to 82 us under fexdarwin-run with glibc's wrappers (M5 Pro).
+ - Private futex mutex, 16 threads x 3000 sections with `sched_yield` inside: 7.4 ms, 1579 FUTEX_WAIT calls.
+ 
+ ## Engine witnesses (MEASURED, 19:25, details in `docs/requests/sig-4.md`)
+@@ -70,6 +73,9 @@ Reproduction: liblkd.a built in a work directory, `fexdarwin-run` host built aga
+ 7. The entries of the shared futex table of a process that died abruptly stay (wakeups counted wrongly); the family directories of crashed runs are cleaned up after one minute.
+ 8. Interruption of JIT code: only at the next syscall as long as the engine has no interrupt page (engine limit, sig-3.md).
+ 9. Absolute REALTIME timeouts are converted once: a later change of the time does not move them.
++10. System V semaphores belong to the family (`sem.shm`), not to the system: a key is not seen by another family. Each set has one queue served oldest first, where Linux keeps wait-for-zero and per-semaphore queues and serves them in its own order (`do_smart_update`): no waiter is passed over, but waiters of different semaphores of a set can be served in another order.
++11. The SEM_UNDO records of a host process killed outright are applied once its death is seen: when an operation on the set would block, by a waiter of the set within 250 ms (one waiter of a set looks every 250 ms, so up to 500 ms when the one that looked last leaves the queue), or when the record pool is full. Until then GETVAL and GETALL show the values without them. A reused host pid hides the death.
++12. At most 4096 queued semaphore operations in a family, and 16384 `sembuf` entries for those of more than 8 operations, then ENOMEM where Linux would allocate. The 2048 shared sleepers of `futex.shm`, shared with shared futex and ntsync waits, bound them too.
+ 
+ ## Open requests
+ 
+diff --git a/lkd/src/include/famsvc.h b/lkd/src/include/famsvc.h
+index cb32f34..a1081c9 100644
+--- a/lkd/src/include/famsvc.h
++++ b/lkd/src/include/famsvc.h
+@@ -18,9 +18,9 @@
+  * (mkdtemp under $TMPDIR, or /tmp when the path would not fit sun_path) and exports the variable; fork
+  * children inherit it; a host re-exec of the runtime keeps it when the engine keeps the environment
+  * (it must keep LKD_FAMSVC_DIR and LKD_FAMSVC_FD, as it keeps LKD_FAMILY_FD). Tests may set
+- * LKD_FAMSVC_DIR to a directory of their own before lkd_init. The directory also holds the shared
+- * futex table (futex.shm). The last process that leaves (lkd_famsvc_shutdown with no peer socket left)
+- * removes the directory.
++ * LKD_FAMSVC_DIR to a directory of their own before lkd_init. The directory also holds the family's
++ * shared tables, the "*.shm" files (futex.shm, ntsync.shm, sem.shm). The last process that leaves
++ * (lkd_famsvc_shutdown with no peer socket left) removes them and the directory.
+  *
+  * Lifetime. Started by lkd_sig_init (so by lkd_init), restarted in the fork child by lkd_sig_fork_child
+  * (new socket for the new host pid; inherited connections are closed), adopted after a host re-exec:
+diff --git a/lkd/src/sig/famsvc.c b/lkd/src/sig/famsvc.c
+index 32716dc..11c0c0d 100644
+--- a/lkd/src/sig/famsvc.c
++++ b/lkd/src/sig/famsvc.c
+@@ -225,8 +225,31 @@ static int recv_msg(int fd, struct fs_wire *h, void **data, int *fds, int *nfds,
+ 
+ /* ---- directory -------------------------------------------------------------------------------- */
+ 
++static int has_suffix(const char *name, const char *suffix)
++{
++    size_t n = strlen(name), k = strlen(suffix);
++    return n > k && !strcmp(name + n - k, suffix);
++}
++
++/* Unlink the family files of d (every "*.shm": the shared tables of futex.c, ntsync.c and sem.c) and,
++ * with sockets, its socket files, then remove d. rmdir fails while anything else is left in it. */
++static void remove_family_dir(const char *d, int sockets)
++{
++    DIR *x = opendir(d);
++    if (!x) return;
++    struct dirent *f;
++    while ((f = readdir(x))) {
++        if (!has_suffix(f->d_name, ".shm") && !(sockets && has_suffix(f->d_name, ".s"))) continue;
++        char q[PATH_MAX];
++        snprintf(q, sizeof q, "%s/%s", d, f->d_name);
++        unlink(q);
++    }
++    closedir(x);
++    rmdir(d);
++}
++
+ /* Remove family directories left by crashed runs: lkdfam.* under base, older than a minute, holding
+- * only sockets of dead processes and the futex file. */
++ * only sockets of dead processes and family files. */
+ static void gc_stale_dirs(const char *base)
+ {
+     DIR *b = opendir(base);
+@@ -243,25 +266,13 @@ static void gc_stale_dirs(const char *base)
+         if (!x) continue;
+         int keep = 0;
+         struct dirent *f;
+-        while ((f = readdir(x)) && !keep) {
+-            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..") || !strcmp(f->d_name, "futex.shm")) continue;
+-            size_t n = strlen(f->d_name);
+-            if (n < 3 || strcmp(f->d_name + n - 2, ".s") != 0) { keep = 1; break; }
+-            int pid = atoi(f->d_name);
+-            if (pid <= 0 || kill(pid, 0) == 0 || errno == EPERM) keep = 1;
+-        }
+-        closedir(x);
+-        if (keep) continue;
+-        x = opendir(d);
+-        if (!x) continue;
+-        while ((f = readdir(x))) {
+-            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..")) continue;
+-            char q[PATH_MAX];
+-            snprintf(q, sizeof q, "%s/%s", d, f->d_name);
+-            unlink(q);
++        while (!keep && (f = readdir(x))) {
++            if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..") || has_suffix(f->d_name, ".shm")) continue;
++            int pid = has_suffix(f->d_name, ".s") ? atoi(f->d_name) : 0;
++            keep = pid <= 0 || kill(pid, 0) == 0 || errno == EPERM;
+         }
+         closedir(x);
+-        rmdir(d);
++        if (!keep) remove_family_dir(d, 1);
+     }
+     closedir(b);
+ }
+@@ -543,7 +554,8 @@ static void pool_drop_all(void)
+     g_pool_n = 0;
+ }
+ 
+-/* Remove sockets of dead processes; remove the directory when no live socket remains. */
++/* Remove sockets of dead processes; remove the family files and the directory when no live socket
++ * remains. */
+ static void sweep_dir(void)
+ {
+     const char *d = lkd_famsvc_dir();
+@@ -553,8 +565,7 @@ static void sweep_dir(void)
+     int live = 0;
+     struct dirent *e;
+     while ((e = readdir(dir))) {
+-        size_t n = strlen(e->d_name);
+-        if (n < 3 || strcmp(e->d_name + n - 2, ".s") != 0) continue;
++        if (!has_suffix(e->d_name, ".s")) continue;
+         int pid = atoi(e->d_name);
+         char p[PATH_MAX];
+         snprintf(p, sizeof p, "%s/%s", d, e->d_name);
+@@ -562,12 +573,7 @@ static void sweep_dir(void)
+         else unlink(p);
+     }
+     closedir(dir);
+-    if (!live) {
+-        char p[PATH_MAX];
+-        snprintf(p, sizeof p, "%s/futex.shm", d);
+-        unlink(p);
+-        rmdir(d);
+-    }
++    if (!live) remove_family_dir(d, 0);
+ }
+ 
+ void lkd_famsvc_shutdown(void)
+diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
+index 24ee3a2..60d54bc 100644
+--- a/lkd/src/sig/futex.c
++++ b/lkd/src/sig/futex.c
+@@ -310,6 +310,8 @@ int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline) { retu
+ 
+ void sig_shared_sleeper_put(struct fx_sleeper *s) { atomic_store(&s->used, 0); }
+ 
++void sig_shared_sleeper_rearm(struct fx_sleeper *s) { atomic_fetch_and(&s->word, 0xffffffff00000000ull); }
++
+ void sig_spin_lock(_Atomic uint32_t *l) { spin_lock(l); }
+ void sig_spin_unlock(_Atomic uint32_t *l) { spin_unlock(l); }
+ 
+diff --git a/lkd/src/sig/sem.c b/lkd/src/sig/sem.c
+new file mode 100644
+index 0000000..66aeb7e
+--- /dev/null
++++ b/lkd/src/sig/sem.c
+@@ -0,0 +1,891 @@
++/* sem.c: System V semaphores: semget, semop, semtimedop, semctl. Models ipc/sem.c and ipc/util.c of
++ * Linux v6.12. Owner: sig.
++ *
++ * Valve's Linux steamclient (tier0 threadtools.cpp) builds thread synchronisation objects on semget and
++ * semop. Without them a Steam game that lists servers hangs (Killing Floor under the Linux engine:
++ * "Thread synchronization object is unuseable", then no frame).
++ *
++ * State. Every guest process is its own host process, so the sets live in "sem.shm" of the family
++ * directory, mapped MAP_SHARED by every process that uses them, like ntsync.shm: the set table, a pool of
++ * semaphores, the undo records (SEM_UNDO) with a pool of adjustments, and the queued operations. One spin
++ * lock (holder's host pid, taken over from a dead holder, futex.c) guards it all. Zero-filled memory is
++ * an empty table. Guest memory is only copied with the lock released.
++ *
++ * Waits follow the kernel. An operation that cannot complete queues itself, oldest first, and sleeps on a
++ * shared sleeper of futex.c, which signals to its task ring. Whoever changes a semaphore (semop, SETVAL,
++ * SETALL, the undo of an exiting process) then performs the queued operations that can now complete, in
++ * queue order, writes their result and wakes them (update_queue), so a waiter never loses its turn to a
++ * newcomer. IPC_RMID wakes every waiter with EIDRM. A waiter whose host process died is dropped instead
++ * of being served. semop is never restarted after a signal handler (signal(7)): an interrupted wait
++ * returns EINTR, a timed-out one EAGAIN.
++ *
++ * Undo. An adjustment record belongs to a guest process (all its threads, CLONE_SYSVSEM) and a set. The
++ * exit of the process applies it, capping each value to [0, SEMVMX] as Linux does (sig_sem_proc_exit). A
++ * fork child starts without records; execve keeps them. A host process killed outright (SIGKILL, a crash)
++ * runs no exit hook: its records are applied the same way once its death is seen, when an operation on
++ * the set would block, when a waiter of the set looks again (one of them every SEM_DEAD_CHECK_NS) or when
++ * the record pool needs room. A host process that exited but was not waited for yet counts as dead.
++ *
++ * Limits. Linux's per-set and per-call limits (SEMMSL 32000, SEMOPM 500, SEMVMX 32767). The family holds
++ * at most SEM_SETS sets, SEM_POOL semaphores, SEM_UNDOS undo records and SEM_WAITERS queued operations;
++ * IPC_INFO reports the first two. A queued operation keeps SEM_INLINE_OPS operations in its entry and
++ * longer ones in a pool of SEM_OPS_POOL. A full waiter table, operation pool or undo table answers ENOMEM,
++ * where Linux would allocate. The shared sleepers of futex.c (FX_SHM_SLEEPERS for the family, shared with
++ * futex and ntsync waits) bound the simultaneous waits too.
++ */
++#include <fcntl.h>
++#include <libproc.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "sig_priv.h"
++
++#define LX_IPC_PRIVATE 0
++#define LX_IPC_CREAT 01000
++#define LX_IPC_EXCL 02000
++#define LX_IPC_NOWAIT 04000
++#define LX_IPC_RMID 0
++#define LX_IPC_SET 1
++#define LX_IPC_STAT 2
++#define LX_IPC_INFO 3
++#define LX_GETPID 11
++#define LX_GETVAL 12
++#define LX_GETALL 13
++#define LX_GETNCNT 14
++#define LX_GETZCNT 15
++#define LX_SETVAL 16
++#define LX_SETALL 17
++#define LX_SEM_STAT 18
++#define LX_SEM_INFO 19
++#define LX_SEM_STAT_ANY 20
++#define LX_SEM_UNDO 0x1000
++#define CAP_IPC_OWNER 15
++#define CAP_SYS_ADMIN 21
++
++#define SEMMSL 32000
++#define SEMOPM 500
++#define SEMVMX 32767
++#define SEMAEM SEMVMX
++#define SEMUSZ 20
++#define SEM_SETS 1024
++#define SEM_POOL 32768
++#define SEM_UNDOS 1024
++#define SEM_ADJ_POOL 65536
++#define SEM_WAITERS 4096
++#define SEM_INLINE_OPS 8           /* operations kept in a queued entry; longer ones go to the pool */
++#define SEM_OPS_POOL 16384
++#define SEM_DEAD_CHECK_NS 250000000ll /* how often a waiter looks for dead undo holders of its set */
++#define SEQ_MULT 32768 /* IPCMNI: id = slot + seq * 32768 */
++#define SEQ_MAX 65536
++
++struct lx_sembuf { uint16_t sem_num; int16_t sem_op, sem_flg; };
++struct lx_ipc64_perm {
++    int32_t key;
++    uint32_t uid, gid, cuid, cgid;
++    uint32_t mode;
++    uint16_t seq, pad2;
++    uint64_t unused1, unused2;
++};
++struct lx_semid64_ds { /* arch/x86/include/uapi/asm/sembuf.h, x86-64 */
++    struct lx_ipc64_perm sem_perm;
++    int64_t sem_otime;
++    uint64_t unused1;
++    int64_t sem_ctime;
++    uint64_t unused2;
++    uint64_t sem_nsems, unused3, unused4;
++};
++struct lx_seminfo { int32_t semmap, semmni, semmns, semmnu, semmsl, semopm, semume, semusz, semvmx, semaem; };
++_Static_assert(sizeof(struct lx_sembuf) == 6, "sembuf");
++_Static_assert(sizeof(struct lx_ipc64_perm) == 48, "ipc64_perm");
++_Static_assert(sizeof(struct lx_semid64_ds) == 104, "semid64_ds");
++_Static_assert(sizeof(struct lx_seminfo) == 40, "seminfo");
++
++struct sem_set {
++    int32_t used, key, seq, nsems;
++    uint32_t mode, uid, gid, cuid, cgid;
++    uint32_t base;             /* first semaphore in the pool */
++    int64_t otime, ctime;
++    int64_t last_reap_ns;      /* when a waiter last looked for dead undo holders (wait_queued) */
++    uint32_t head, tail;       /* queued operations, oldest first (waiter index + 1) */
++};
++struct sem_val { int32_t val, pid; };
++struct sem_undo {
++    uint32_t used, set, nsems, adj; /* set: slot; adj: first adjustment in the pool */
++    int32_t seq, pid, host_pid, _pad;
++};
++struct sem_waiter {
++    uint32_t used, set, next, prev;
++    int32_t status;            /* 1 queued, else the result handed over (0, -LX_EAGAIN, -LX_ERANGE, -LX_EIDRM) */
++    uint32_t sleeper;          /* shared sleeper index of futex.c */
++    uint32_t undo, nsops;      /* undo: record index + 1, 0 none */
++    int32_t pid, host_pid;     /* guest process (sempid) and host process of the waiter */
++    uint32_t blocking;         /* the operation it waits for (GETNCNT, GETZCNT) */
++    uint32_t ops;              /* nsops > SEM_INLINE_OPS: first entry in the operation pool */
++    struct lx_sembuf sops[SEM_INLINE_OPS];
++};
++_Static_assert(sizeof(struct sem_waiter) == 96, "sem_waiter");
++struct sem_shm {
++    _Atomic uint32_t lock;
++    int32_t next_seq, used_sems;
++    uint32_t whint;            /* where waiter_alloc starts looking */
++    uint64_t pool_map[SEM_POOL / 64];
++    uint64_t adj_map[SEM_ADJ_POOL / 64];
++    uint64_t ops_map[SEM_OPS_POOL / 64];
++    struct sem_set set[SEM_SETS];
++    struct sem_val val[SEM_POOL];
++    int16_t adj[SEM_ADJ_POOL];
++    struct lx_sembuf ops[SEM_OPS_POOL];
++    struct sem_undo undo[SEM_UNDOS];
++    struct sem_waiter w[SEM_WAITERS];
++};
++
++static struct sem_shm *g_sem;
++static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* ---- the shared file ---------------------------------------------------------------------------- */
++
++static int sem_path(char *path, size_t n)
++{
++    const char *d = lkd_famsvc_dir();
++    return d && snprintf(path, n, "%s/sem.shm", d) < (int)n ? 0 : -1;
++}
++
++/* create: make the file when it is missing (a syscall), else map it only if a process already made it
++ * (the exit of a process that never used semaphores). */
++static struct sem_shm *sem_map(int create)
++{
++    struct sem_shm *m = __atomic_load_n(&g_sem, __ATOMIC_ACQUIRE);
++    if (m) return m;
++    char path[1024];
++    if (sem_path(path, sizeof path) < 0) return NULL;
++    pthread_mutex_lock(&g_map_lock);
++    if (!g_sem) {
++        int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0600);
++        if (fd >= 0) {
++            struct stat st;
++            if (fstat(fd, &st) == 0 && (st.st_size >= (off_t)sizeof(struct sem_shm) ||
++                                        ftruncate(fd, (off_t)sizeof(struct sem_shm)) == 0)) {
++                void *p = mmap(NULL, sizeof(struct sem_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++                if (p != MAP_FAILED) __atomic_store_n(&g_sem, (struct sem_shm *)p, __ATOMIC_RELEASE);
++            }
++            close(fd);
++        }
++    }
++    pthread_mutex_unlock(&g_map_lock);
++    return g_sem;
++}
++
++static void lock(void) { sig_spin_lock(&g_sem->lock); }
++static void unlock(void) { sig_spin_unlock(&g_sem->lock); }
++
++/* ---- helpers ------------------------------------------------------------------------------------ */
++
++static int32_t guest_pid(lkd_task *t) { return t && t->proc ? t->proc->pid : 0; }
++static uint32_t euid(lkd_task *t) { return t && t->proc ? t->proc->cred.euid : 0; }
++static uint32_t egid(lkd_task *t) { return t && t->proc ? t->proc->cred.egid : 0; }
++static int capable(lkd_task *t, int cap) { return t && t->proc && ((t->proc->cred.cap_eff >> cap) & 1); }
++static int64_t now_s(void) { return lkd_guest_clock_ns(LX_CLOCK_REALTIME) / 1000000000ll; }
++
++/* The host process is gone or a zombie. kill(pid, 0) still succeeds on a zombie, and the parent that would
++ * wait for it may be the process blocked on its semaphore. proc_pidinfo answers ESRCH for a zombie too,
++ * in 0.6 us where sysctl(KERN_PROC_PID) takes 11 us (MEASURED, macOS 27). */
++static int host_dead(int32_t pid)
++{
++    if (pid <= 0) return 0;
++    struct proc_bsdshortinfo si;
++    if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof si) == (int)sizeof si) return 0;
++    if (errno == ESRCH) return 1;
++    return kill(pid, 0) < 0 && errno == ESRCH;
++}
++
++/* host_dead for the host process of a record or a waiter met in a walk: not this process, nor *alive,
++ * the last one the walk saw alive. */
++static int dead_other(int32_t pid, int32_t *alive)
++{
++    if (pid == (int32_t)getpid() || pid == *alive) return 0;
++    if (host_dead(pid)) return 1;
++    *alive = pid;
++    return 0;
++}
++
++static int in_group(lkd_task *t, uint32_t g)
++{
++    if (!t || !t->proc) return 0;
++    if (t->proc->cred.egid == g) return 1;
++    for (uint32_t i = 0; i < t->proc->cred.ngroups && i < LKD_MAX_GROUPS; i++)
++        if (t->proc->cred.groups[i] == g) return 1;
++    return 0;
++}
++
++/* ipcperms (ipc/util.c): -1 when a requested rwx bit is not granted */
++static int ipcperms(lkd_task *t, const struct sem_set *s, int flag)
++{
++    uint32_t uid = euid(t);
++    int requested = (flag >> 6) | (flag >> 3) | flag;
++    int granted = (int)s->mode;
++    if (uid == s->cuid || uid == s->uid) granted >>= 6;
++    else if (in_group(t, s->cgid) || in_group(t, s->gid)) granted >>= 3;
++    if ((requested & ~granted & 0007) && !capable(t, CAP_IPC_OWNER)) return -1;
++    return 0;
++}
++
++/* ipcctl_obtain_check (ipc/util.c): IPC_SET and IPC_RMID belong to the creator, the owner or an admin */
++static int owner_or_admin(lkd_task *t, const struct sem_set *s)
++{
++    uint32_t uid = euid(t);
++    return uid == s->uid || uid == s->cuid || capable(t, CAP_SYS_ADMIN);
++}
++
++/* The set in the slot of id >= 0, whatever its sequence: ipc_obtain_object_idr keeps the low bits
++ * (ipcid_to_idx). */
++static struct sem_set *slot_of(int id)
++{
++    int slot = id % SEQ_MULT;
++    return slot < SEM_SETS && g_sem->set[slot].used ? &g_sem->set[slot] : NULL;
++}
++static struct sem_set *by_id(int id)
++{
++    struct sem_set *s = slot_of(id);
++    return s && s->seq == id / SEQ_MULT ? s : NULL;
++}
++static int set_id(const struct sem_set *s) { return (int)(s - g_sem->set) + s->seq * SEQ_MULT; }
++static uint32_t set_slot(const struct sem_set *s) { return (uint32_t)(s - g_sem->set); }
++static struct sem_val *vals(const struct sem_set *s) { return &g_sem->val[s->base]; }
++
++/* Bit maps of the semaphore and adjustment pools: first fit of n consecutive free entries. */
++static void bits_set(uint64_t *map, uint32_t i, uint32_t n, int on)
++{
++    for (; n; n--, i++) {
++        if (on) map[i >> 6] |= 1ull << (i & 63);
++        else map[i >> 6] &= ~(1ull << (i & 63));
++    }
++}
++static int64_t range_alloc(uint64_t *map, uint32_t size, uint32_t n)
++{
++    uint32_t run = 0;
++    for (uint32_t i = 0; i < size; i++) {
++        if ((map[i >> 6] >> (i & 63)) & 1) { run = 0; continue; }
++        if (++run == n) {
++            uint32_t start = i + 1 - n;
++            bits_set(map, start, n, 1);
++            return start;
++        }
++    }
++    return -1;
++}
++
++/* ---- undo records -------------------------------------------------------------------------------- */
++
++static struct sem_undo *undo_of(uint32_t idx) { return idx ? &g_sem->undo[idx - 1] : NULL; }
++
++static void undo_free(struct sem_undo *u)
++{
++    bits_set(g_sem->adj_map, u->adj, u->nsems, 0);
++    u->used = 0;
++}
++
++static int undo_of_set(const struct sem_undo *u, const struct sem_set *s)
++{
++    return u->used && u->set == set_slot(s) && u->seq == s->seq;
++}
++
++static void update_queue(struct sem_set *s);
++
++/* exit_sem (ipc/sem.c): add the adjustments, each value capped to [0, SEMVMX], drop the record, then serve
++ * the set's queue. A record's set is live: freeary drops its records first. Lock held. */
++static void undo_apply(struct sem_undo *u)
++{
++    struct sem_set *s = &g_sem->set[u->set];
++    for (uint32_t k = 0; k < u->nsems; k++) {
++        int16_t a = g_sem->adj[u->adj + k];
++        if (!a) continue;
++        struct sem_val *v = &vals(s)[k];
++        v->val += a;
++        if (v->val < 0) v->val = 0;
++        if (v->val > SEMVMX) v->val = SEMVMX;
++        v->pid = u->pid;
++    }
++    undo_free(u);
++    update_queue(s);
++}
++
++/* The records of host processes that died without running their exit (SIGKILL, a crash): apply them as
++ * exit_sem would have. s: only the records of that set; NULL: all. Returns how many. Lock held. */
++static int undo_reap_dead(const struct sem_set *s)
++{
++    int32_t alive = 0;
++    int n = 0;
++    for (uint32_t i = 0; i < SEM_UNDOS; i++) {
++        struct sem_undo *u = &g_sem->undo[i];
++        if (!u->used || (s && !undo_of_set(u, s)) || !dead_other(u->host_pid, &alive)) continue;
++        undo_apply(u);
++        n++;
++    }
++    return n;
++}
++
++/* A new record of process pid of this host process for set s. 0 when the table or the pool is full. */
++static uint32_t undo_alloc(struct sem_set *s, int32_t pid)
++{
++    uint32_t i = 0;
++    while (i < SEM_UNDOS && g_sem->undo[i].used) i++;
++    if (i == SEM_UNDOS) return 0;
++    int64_t adj = range_alloc(g_sem->adj_map, SEM_ADJ_POOL, (uint32_t)s->nsems);
++    if (adj < 0) return 0;
++    g_sem->undo[i] = (struct sem_undo){ .used = 1, .set = set_slot(s), .nsems = (uint32_t)s->nsems,
++                                        .adj = (uint32_t)adj, .seq = s->seq, .pid = pid,
++                                        .host_pid = (int32_t)getpid() };
++    memset(&g_sem->adj[adj], 0, (size_t)s->nsems * sizeof g_sem->adj[0]);
++    return i + 1;
++}
++
++/* find_alloc_undo (ipc/sem.c): the record of process pid for set s, made on first use. When full, the
++ * records of dead host processes make room. 0 when still full. */
++static uint32_t undo_find_alloc(struct sem_set *s, int32_t pid)
++{
++    int32_t host = (int32_t)getpid();
++    for (uint32_t i = 0; i < SEM_UNDOS; i++) {
++        struct sem_undo *u = &g_sem->undo[i];
++        if (undo_of_set(u, s) && u->pid == pid && u->host_pid == host) return i + 1;
++    }
++    uint32_t i = undo_alloc(s, pid);
++    if (!i && undo_reap_dead(NULL)) i = undo_alloc(s, pid);
++    return i;
++}
++
++/* SETVAL and SETALL clear the adjustments of every process for the semaphores they set. */
++static void undo_clear(const struct sem_set *s, int semnum)
++{
++    for (uint32_t i = 0; i < SEM_UNDOS; i++) {
++        struct sem_undo *u = &g_sem->undo[i];
++        if (!undo_of_set(u, s)) continue;
++        if (semnum >= 0) g_sem->adj[u->adj + (uint32_t)semnum] = 0;
++        else memset(&g_sem->adj[u->adj], 0, (size_t)u->nsems * sizeof g_sem->adj[0]);
++    }
++}
++
++/* ---- operations and the queue -------------------------------------------------------------------- */
++
++/* perform_atomic_semop_slow (ipc/sem.c): apply the operations in order, or none of them. Returns 0 done,
++ * 1 would block (*blocking: index of the operation), -LX_EAGAIN (would block with IPC_NOWAIT) or
++ * -LX_ERANGE (above SEMVMX, or an adjustment outside [-SEMAEM-1, SEMAEM]). */
++static int perform(const struct sem_set *s, const struct lx_sembuf *sops, uint32_t nsops, struct sem_undo *un,
++                   int32_t pid, uint32_t *blocking)
++{
++    struct sem_val *v = vals(s);
++    int16_t *adj = un ? &g_sem->adj[un->adj] : NULL;
++    uint32_t i;
++    int r;
++    for (i = 0; i < nsops; i++) {
++        const struct lx_sembuf *op = &sops[i];
++        int32_t result = v[op->sem_num].val;
++        if (!op->sem_op && result) goto would_block;
++        result += op->sem_op;
++        if (result < 0) goto would_block;
++        if (result > SEMVMX) { r = -LX_ERANGE; goto revert; }
++        if (op->sem_flg & LX_SEM_UNDO) {
++            int u = adj[op->sem_num] - op->sem_op;
++            if (u < -SEMAEM - 1 || u > SEMAEM) { r = -LX_ERANGE; goto revert; }
++            adj[op->sem_num] = (int16_t)u;
++        }
++        v[op->sem_num].val = result;
++    }
++    for (i = 0; i < nsops; i++) v[sops[i].sem_num].pid = pid;
++    return 0;
++would_block:
++    *blocking = i;
++    r = (sops[i].sem_flg & LX_IPC_NOWAIT) ? -LX_EAGAIN : 1;
++revert:
++    while (i-- > 0) {
++        v[sops[i].sem_num].val -= sops[i].sem_op;
++        if (sops[i].sem_flg & LX_SEM_UNDO) adj[sops[i].sem_num] += sops[i].sem_op;
++    }
++    return r;
++}
++
++static struct sem_waiter *wt(uint32_t i) { return &g_sem->w[i - 1]; }
++static struct lx_sembuf *wops(struct sem_waiter *w)
++{
++    return w->nsops > SEM_INLINE_OPS ? &g_sem->ops[w->ops] : w->sops;
++}
++
++static void q_append(struct sem_set *s, uint32_t i)
++{
++    struct sem_waiter *w = wt(i);
++    w->next = 0;
++    w->prev = s->tail;
++    if (s->tail) wt(s->tail)->next = i;
++    else s->head = i;
++    s->tail = i;
++}
++
++static void q_remove(struct sem_set *s, uint32_t i)
++{
++    struct sem_waiter *w = wt(i);
++    if (w->prev) wt(w->prev)->next = w->next;
++    else s->head = w->next;
++    if (w->next) wt(w->next)->prev = w->prev;
++    else s->tail = w->prev;
++    w->next = w->prev = 0;
++}
++
++/* A free entry for nsops operations, with room in the operation pool when they do not fit inline. 0 when
++ * full. */
++static uint32_t waiter_alloc(uint32_t nsops)
++{
++    for (uint32_t k = 0; k < SEM_WAITERS; k++) {
++        uint32_t i = (g_sem->whint + k) % SEM_WAITERS;
++        struct sem_waiter *w = &g_sem->w[i];
++        if (w->used) continue;
++        int64_t ops = 0;
++        if (nsops > SEM_INLINE_OPS && (ops = range_alloc(g_sem->ops_map, SEM_OPS_POOL, nsops)) < 0) return 0;
++        w->used = 1;
++        w->nsops = nsops;
++        w->ops = (uint32_t)ops;
++        g_sem->whint = (i + 1) % SEM_WAITERS;
++        return i + 1;
++    }
++    return 0;
++}
++
++static void waiter_free(struct sem_waiter *w)
++{
++    if (w->nsops > SEM_INLINE_OPS) bits_set(g_sem->ops_map, w->ops, w->nsops, 0);
++    w->used = 0;
++}
++
++/* update_queue and do_smart_update (ipc/sem.c): complete the queued operations that can proceed now,
++ * oldest first. A completed operation that changed a value can unblock an older one: scan again from
++ * the head (check_restart). Lock held. */
++static void update_queue(struct sem_set *s)
++{
++    int32_t alive = 0;
++again:
++    for (uint32_t i = s->head, next; i; i = next) {
++        struct sem_waiter *w = wt(i);
++        next = w->next;
++        if (dead_other(w->host_pid, &alive)) { q_remove(s, i); waiter_free(w); continue; }
++        const struct lx_sembuf *ops = wops(w);
++        int r = perform(s, ops, w->nsops, undo_of(w->undo), w->pid, &w->blocking);
++        if (r > 0) continue;
++        q_remove(s, i);
++        w->status = r;
++        sig_shared_sleeper_wake(w->sleeper);
++        if (r) continue;
++        s->otime = now_s();
++        for (uint32_t k = 0; k < w->nsops; k++)
++            if (ops[k].sem_op) goto again;
++    }
++}
++
++/* count_semcnt (ipc/sem.c): queued operations blocked on semnum, by decrement or by wait-for-zero */
++static int count_semcnt(const struct sem_set *s, int semnum, int zero)
++{
++    int n = 0;
++    for (uint32_t i = s->head; i; i = wt(i)->next) {
++        struct sem_waiter *w = wt(i);
++        const struct lx_sembuf *op = &wops(w)[w->blocking];
++        if (op->sem_num == semnum && (zero ? op->sem_op == 0 : op->sem_op < 0)) n++;
++    }
++    return n;
++}
++
++/* freeary (ipc/sem.c): wake every waiter with EIDRM, drop the undo records, free the set. Lock held. */
++static void freeary(struct sem_set *s)
++{
++    for (uint32_t i = 0; i < SEM_UNDOS; i++)
++        if (undo_of_set(&g_sem->undo[i], s)) undo_free(&g_sem->undo[i]);
++    int32_t alive = 0;
++    for (uint32_t i = s->head, next; i; i = next) {
++        struct sem_waiter *w = wt(i);
++        next = w->next;
++        w->next = w->prev = 0;
++        if (dead_other(w->host_pid, &alive)) { waiter_free(w); continue; }
++        w->status = -LX_EIDRM;
++        sig_shared_sleeper_wake(w->sleeper);
++    }
++    s->head = s->tail = 0;
++    bits_set(g_sem->pool_map, s->base, (uint32_t)s->nsems, 0);
++    g_sem->used_sems -= s->nsems;
++    s->used = 0;
++}
++
++/* ---- syscalls ------------------------------------------------------------------------------------ */
++
++LKD_SYSCALL(semget)
++{
++    int32_t key = (int32_t)LKD_ARGI(0);
++    int nsems = LKD_ARGI(1), flg = LKD_ARGI(2);
++    if (nsems < 0 || nsems > SEMMSL) return -LX_EINVAL;
++    if (!sem_map(1)) return -LX_ENOMEM;
++    lock();
++    struct sem_set *s = NULL;
++    if (key != LX_IPC_PRIVATE)
++        for (int i = 0; i < SEM_SETS; i++)
++            if (g_sem->set[i].used && g_sem->set[i].key == key) { s = &g_sem->set[i]; break; }
++    int64_t r;
++    if (s) { /* ipcget_public: EEXIST, then sem_more_checks, then the permissions */
++        if ((flg & LX_IPC_CREAT) && (flg & LX_IPC_EXCL)) r = -LX_EEXIST;
++        else if (nsems > s->nsems) r = -LX_EINVAL;
++        else if (ipcperms(t, s, flg)) r = -LX_EACCES;
++        else r = set_id(s);
++        unlock();
++        return r;
++    }
++    if (key != LX_IPC_PRIVATE && !(flg & LX_IPC_CREAT)) { unlock(); return -LX_ENOENT; }
++    /* newary */
++    if (!nsems) { unlock(); return -LX_EINVAL; }
++    if (g_sem->used_sems + nsems > SEM_POOL) { unlock(); return -LX_ENOSPC; }
++    for (int i = 0; i < SEM_SETS && !s; i++)
++        if (!g_sem->set[i].used) s = &g_sem->set[i];
++    int64_t base = s ? range_alloc(g_sem->pool_map, SEM_POOL, (uint32_t)nsems) : -1;
++    if (base < 0) { unlock(); return -LX_ENOSPC; }
++    memset(s, 0, sizeof *s);
++    s->used = 1;
++    s->key = key;
++    s->seq = g_sem->next_seq;
++    g_sem->next_seq = (g_sem->next_seq + 1) % SEQ_MAX;
++    s->nsems = nsems;
++    s->base = (uint32_t)base;
++    s->mode = (uint32_t)flg & 0777;
++    s->uid = s->cuid = euid(t);
++    s->gid = s->cgid = egid(t);
++    s->ctime = now_s();
++    memset(vals(s), 0, (size_t)nsems * sizeof(struct sem_val));
++    g_sem->used_sems += nsems;
++    r = set_id(s);
++    unlock();
++    return r;
++}
++
++/* Sleep until the queued operation wi is served, its set goes, a signal or the deadline. Nobody wakes a
++ * waiter when a holder dies without its exit, so the waiters of a set apply the undo records of its dead
++ * holders themselves, one of them every SEM_DEAD_CHECK_NS. Returns the result of the operation. */
++static int64_t wait_queued(lkd_task *t, uint32_t wi, struct fx_sleeper *sl, int64_t deadline)
++{
++    struct sem_waiter *w = wt(wi);
++    struct sem_set *s = &g_sem->set[w->set];
++    int64_t r;
++    for (;;) {
++        int64_t until = lkd_host_mono_ns() + SEM_DEAD_CHECK_NS;
++        if (deadline >= 0 && deadline < until) until = deadline;
++        int sr = sig_shared_sleep(t, sl, until);
++        lock();
++        int64_t now = lkd_host_mono_ns();
++        int early = sr == 0 && (deadline < 0 || now < deadline);
++        if (early && w->status == 1 && now - s->last_reap_ns >= SEM_DEAD_CHECK_NS) {
++            s->last_reap_ns = now;
++            undo_reap_dead(s);
++        }
++        if (w->status != 1) { /* served, or the set was removed */
++            r = w->status;
++            break;
++        }
++        if (sr < 0 || (sr == 0 && !early)) {
++            r = sr < 0 ? -LX_EINTR : -LX_EAGAIN;
++            q_remove(s, wi); /* still queued: its set still exists */
++            break;
++        }
++        /* Woken with the status still 1: a stray wake (a late waker of the sleeper's previous owner).
++         * Every real wake comes under the lock after the status changes, so none is lost by clearing it
++         * and sleeping again. */
++        if (sr > 0) sig_shared_sleeper_rearm(sl);
++        unlock();
++    }
++    waiter_free(w);
++    unlock();
++    return r;
++}
++
++/* do_semtimedop (ipc/sem.c). utimeout: a relative struct timespec, 0 to wait without limit. */
++static int64_t do_semtimedop(lkd_task *t, int semid, uint64_t usops, uint64_t nsops, uint64_t utimeout)
++{
++    if (nsops < 1 || semid < 0) return -LX_EINVAL;
++    if (nsops > SEMOPM) return -LX_E2BIG;
++    struct lx_sembuf sops[SEMOPM];
++    if (lkd_user_read(usops, sops, nsops * sizeof sops[0])) return -LX_EFAULT;
++    int64_t deadline = -1;
++    if (utimeout) {
++        int64_t rel;
++        int e = sig_read_timeout(utimeout, &rel);
++        if (e) return e;
++        deadline = lkd_host_mono_ns() + rel;
++    }
++    uint32_t max = 0;
++    int undos = 0, alter = 0;
++    for (uint32_t i = 0; i < nsops; i++) {
++        if (sops[i].sem_num >= max) max = sops[i].sem_num;
++        if (sops[i].sem_flg & LX_SEM_UNDO) undos = 1;
++        if (sops[i].sem_op) alter = 1;
++    }
++    if (!sem_map(1)) return -LX_ENOMEM;
++    int32_t pid = guest_pid(t);
++    struct fx_sleeper *sl = NULL;
++    int reaped = 0;
++    int64_t r;
++    for (;;) {
++        lock();
++        struct sem_set *s = by_id(semid);
++        uint32_t un = 0;
++        if (!s) r = -LX_EINVAL;
++        else if (max >= (uint32_t)s->nsems) r = -LX_EFBIG;
++        else if (ipcperms(t, s, alter ? 0222 : 0444)) r = -LX_EACCES;
++        else if (undos && !(un = undo_find_alloc(s, pid))) r = -LX_ENOMEM;
++        else r = 0;
++        if (r) { unlock(); break; }
++        uint32_t blocking = 0;
++        r = perform(s, sops, (uint32_t)nsops, undo_of(un), pid, &blocking);
++        /* would block: the holder may be a process that died without its exit (looked for once a call) */
++        if ((r > 0 || r == -LX_EAGAIN) && !reaped) {
++            reaped = 1;
++            if (undo_reap_dead(s)) r = perform(s, sops, (uint32_t)nsops, undo_of(un), pid, &blocking);
++        }
++        if (r <= 0) {
++            if (!r) {
++                s->otime = now_s();
++                if (alter) update_queue(s);
++            }
++            unlock();
++            break;
++        }
++        if (deadline >= 0 && lkd_host_mono_ns() >= deadline) { unlock(); r = -LX_EAGAIN; break; }
++        if (!sl) {
++            /* the sleeper comes from futex.c's table, under its own lock: take one, then try again */
++            unlock();
++            if (!(sl = sig_shared_sleeper_get(t))) { r = -LX_ENOMEM; break; }
++            continue;
++        }
++        uint32_t wi = waiter_alloc((uint32_t)nsops);
++        if (!wi) { unlock(); r = -LX_ENOMEM; break; }
++        struct sem_waiter *w = wt(wi);
++        w->set = set_slot(s);
++        w->status = 1;
++        w->sleeper = sig_shared_sleeper_index(sl);
++        w->undo = un;
++        w->pid = pid;
++        w->host_pid = (int32_t)getpid();
++        w->blocking = blocking;
++        memcpy(wops(w), sops, nsops * sizeof sops[0]);
++        q_append(s, wi);
++        unlock();
++        r = wait_queued(t, wi, sl, deadline);
++        break;
++    }
++    if (sl) sig_shared_sleeper_put(sl);
++    return r;
++}
++
++LKD_SYSCALL(semop)
++{
++    return do_semtimedop(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGU(2), 0);
++}
++
++LKD_SYSCALL(semtimedop)
++{
++    return do_semtimedop(t, LKD_ARGI(0), LKD_ARGP(1), LKD_ARGU(2), LKD_ARGP(3));
++}
++
++static int64_t semctl_info(int cmd, uint64_t buf)
++{
++    struct lx_seminfo in = { 0 };
++    in.semmni = SEM_SETS;
++    in.semmns = SEM_POOL;
++    in.semmsl = SEMMSL;
++    in.semopm = SEMOPM;
++    in.semvmx = SEMVMX;
++    in.semmnu = SEM_POOL;
++    in.semmap = SEM_POOL;
++    in.semume = SEMOPM;
++    int used = 0, max = 0; /* ipc_get_maxidx, 0 without sets */
++    lock();
++    for (int i = 0; i < SEM_SETS; i++)
++        if (g_sem->set[i].used) { used++; max = i; }
++    if (cmd == LX_SEM_INFO) {
++        in.semusz = used;
++        in.semaem = g_sem->used_sems;
++    } else {
++        in.semusz = SEMUSZ;
++        in.semaem = SEMAEM;
++    }
++    unlock();
++    if (lkd_user_write(buf, &in, sizeof in)) return -LX_EFAULT;
++    return max;
++}
++
++static int64_t semctl_stat(lkd_task *t, int semid, int cmd, uint64_t buf)
++{
++    struct lx_semid64_ds d;
++    memset(&d, 0, sizeof d);
++    int64_t r;
++    lock();
++    struct sem_set *s = cmd == LX_IPC_STAT ? by_id(semid) : slot_of(semid); /* SEM_STAT*: an index */
++    if (!s) r = -LX_EINVAL;
++    else if (cmd != LX_SEM_STAT_ANY && ipcperms(t, s, 0444)) r = -LX_EACCES;
++    else {
++        d.sem_perm.key = s->key;
++        d.sem_perm.uid = s->uid;
++        d.sem_perm.gid = s->gid;
++        d.sem_perm.cuid = s->cuid;
++        d.sem_perm.cgid = s->cgid;
++        d.sem_perm.mode = s->mode;
++        d.sem_perm.seq = (uint16_t)s->seq;
++        d.sem_otime = s->otime;
++        d.sem_ctime = s->ctime;
++        d.sem_nsems = (uint64_t)s->nsems;
++        r = cmd == LX_IPC_STAT ? 0 : set_id(s);
++    }
++    unlock();
++    if (r < 0) return r;
++    if (lkd_user_write(buf, &d, sizeof d)) return -LX_EFAULT;
++    return r;
++}
++
++/* SETVAL and SETALL: n values from first, then the adjustments of every process for them are cleared and
++ * the queue served. Lock held. */
++static void set_vals(struct sem_set *s, int first, int n, const uint16_t *src, int32_t pid)
++{
++    for (int i = 0; i < n; i++) vals(s)[first + i] = (struct sem_val){ .val = src[i], .pid = pid };
++    undo_clear(s, n == 1 ? first : -1);
++    s->ctime = now_s();
++    update_queue(s);
++}
++
++/* GETALL and SETALL (semctl_main, ipc/sem.c). The buffer is allocated with the lock released; a set
++ * removed meanwhile is EIDRM, as in Linux. */
++static int64_t semctl_all(lkd_task *t, int semid, int cmd, uint64_t arg)
++{
++    int64_t r = 0;
++    int n = 0;
++    lock();
++    struct sem_set *s = by_id(semid);
++    if (!s) r = -LX_EINVAL;
++    else if (ipcperms(t, s, cmd == LX_SETALL ? 0222 : 0444)) r = -LX_EACCES;
++    else n = s->nsems;
++    unlock();
++    if (r) return r;
++    size_t size = (size_t)n * sizeof(uint16_t);
++    uint16_t *io = malloc(size);
++    if (!io) return -LX_ENOMEM;
++    if (cmd == LX_SETALL) {
++        if (lkd_user_read(arg, io, size)) r = -LX_EFAULT;
++        for (int i = 0; !r && i < n; i++)
++            if (io[i] > SEMVMX) r = -LX_ERANGE;
++    }
++    if (!r) {
++        lock();
++        if (!(s = by_id(semid))) r = -LX_EIDRM; /* the same id is the same set, with the same n */
++        else if (cmd == LX_SETALL) set_vals(s, 0, n, io, guest_pid(t));
++        else for (int i = 0; i < n; i++) io[i] = (uint16_t)vals(s)[i].val;
++        unlock();
++    }
++    if (!r && cmd == LX_GETALL && lkd_user_write(arg, io, size)) r = -LX_EFAULT;
++    free(io);
++    return r;
++}
++
++/* semctl_main (ipc/sem.c): GETVAL, GETPID, GETNCNT and GETZCNT read one semaphore */
++static int64_t semctl_main(lkd_task *t, int semid, int semnum, int cmd)
++{
++    int64_t r = 0;
++    lock();
++    struct sem_set *s = by_id(semid);
++    if (!s) r = -LX_EINVAL;
++    else if (ipcperms(t, s, 0444)) r = -LX_EACCES;
++    else if (semnum < 0 || semnum >= s->nsems) r = -LX_EINVAL;
++    else switch (cmd) {
++    case LX_GETVAL: r = vals(s)[semnum].val; break;
++    case LX_GETPID: r = vals(s)[semnum].pid; break;
++    case LX_GETNCNT: r = count_semcnt(s, semnum, 0); break;
++    case LX_GETZCNT: r = count_semcnt(s, semnum, 1); break;
++    }
++    unlock();
++    return r;
++}
++
++static int64_t semctl_setval(lkd_task *t, int semid, int semnum, int val)
++{
++    if (val > SEMVMX || val < 0) return -LX_ERANGE;
++    lock();
++    struct sem_set *s = by_id(semid);
++    int64_t r = 0;
++    if (!s) r = -LX_EINVAL;
++    else if (semnum < 0 || semnum >= s->nsems) r = -LX_EINVAL;
++    else if (ipcperms(t, s, 0222)) r = -LX_EACCES;
++    else set_vals(s, semnum, 1, &(uint16_t){ (uint16_t)val }, guest_pid(t));
++    unlock();
++    return r;
++}
++
++LKD_SYSCALL(semctl)
++{
++    int semid = LKD_ARGI(0), semnum = LKD_ARGI(1), cmd = LKD_ARGI(2);
++    uint64_t arg = LKD_ARGU(3); /* union semun, by value */
++    if (semid < 0) return -LX_EINVAL;
++    if (!sem_map(1)) return -LX_ENOMEM;
++    switch (cmd) {
++    case LX_IPC_INFO:
++    case LX_SEM_INFO:
++        return semctl_info(cmd, arg);
++    case LX_IPC_STAT:
++    case LX_SEM_STAT:
++    case LX_SEM_STAT_ANY:
++        return semctl_stat(t, semid, cmd, arg);
++    case LX_GETALL:
++    case LX_SETALL:
++        return semctl_all(t, semid, cmd, arg);
++    case LX_GETVAL:
++    case LX_GETPID:
++    case LX_GETNCNT:
++    case LX_GETZCNT:
++        return semctl_main(t, semid, semnum, cmd);
++    case LX_SETVAL:
++        return semctl_setval(t, semid, semnum, (int)(int32_t)arg); /* little-endian: the low half */
++    case LX_IPC_SET:
++    case LX_IPC_RMID: {
++        struct lx_semid64_ds d;
++        if (cmd == LX_IPC_SET && lkd_user_read(arg, &d, sizeof d)) return -LX_EFAULT;
++        int64_t r = 0;
++        lock();
++        struct sem_set *s = by_id(semid);
++        if (!s) r = -LX_EINVAL;
++        else if (!owner_or_admin(t, s)) r = -LX_EPERM;
++        else if (cmd == LX_IPC_RMID) freeary(s);
++        else if (d.sem_perm.uid == UINT32_MAX || d.sem_perm.gid == UINT32_MAX) r = -LX_EINVAL; /* !uid_valid */
++        else { /* ipc_update_perm */
++            s->uid = d.sem_perm.uid;
++            s->gid = d.sem_perm.gid;
++            s->mode = (s->mode & ~0777u) | (d.sem_perm.mode & 0777u);
++            s->ctime = now_s();
++        }
++        unlock();
++        return r;
++    }
++    }
++    return -LX_EINVAL;
++}
++
++/* exit_sem (ipc/sem.c): the guest process of t exits; apply and drop its adjustments. */
++void sig_sem_proc_exit(lkd_task *t)
++{
++    if (!t || !t->proc || !sem_map(0)) return;
++    int32_t pid = t->proc->pid, host = (int32_t)getpid();
++    lock();
++    for (uint32_t i = 0; i < SEM_UNDOS; i++) {
++        struct sem_undo *u = &g_sem->undo[i];
++        if (u->used && u->pid == pid && u->host_pid == host) undo_apply(u);
++    }
++    unlock();
++}
++
++/* In a fork child: the map lock may have been held by a thread that does not exist here. */
++void sig_sem_fork_child(void) { lkd_fork_reinit_mutex(&g_map_lock, 0); }
++
++void sig_sem_register(void)
++{
++    LKD_REGISTER(semget);
++    LKD_REGISTER(semop);
++    LKD_REGISTER(semtimedop);
++    LKD_REGISTER(semctl);
++}
+diff --git a/lkd/src/sig/sig_priv.h b/lkd/src/sig/sig_priv.h
+index 96d81e2..fe99176 100644
+--- a/lkd/src/sig/sig_priv.h
++++ b/lkd/src/sig/sig_priv.h
+@@ -91,9 +91,16 @@ uint32_t sig_shared_sleeper_index(struct fx_sleeper *s); /* 1-based */
+ void sig_shared_sleeper_wake(uint32_t index);
+ int sig_shared_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline);
+ void sig_shared_sleeper_put(struct fx_sleeper *s);
++/* Forget a wake, keep the ring count: the owner sleeps again on s. The caller knows the wake was stray. */
++void sig_shared_sleeper_rearm(struct fx_sleeper *s);
+ void sig_spin_lock(_Atomic uint32_t *l);
+ void sig_spin_unlock(_Atomic uint32_t *l);
+ 
++/* ---- sem.c ------------------------------------------------------------------------------------ */
++void sig_sem_register(void);
++void sig_sem_proc_exit(lkd_task *t); /* the guest process of t exits: apply its SEM_UNDO adjustments */
++void sig_sem_fork_child(void);
++
+ /* ---- ntsync.c --------------------------------------------------------------------------------- */
+ void sig_ntsync_host_exit(void);  /* last guest process of this host process: release its ntsync slots */
+ void sig_ntsync_fork_child(void);
+@@ -171,5 +178,8 @@ void lkd_futex_set_key_fn(int (*fn)(lkd_task *t, uint64_t gva, int private_hint,
+ 
+ /* ---- syscalls.c ------------------------------------------------------------------------------- */
+ void sig_syscalls_register(void);
++/* A relative struct timespec of the guest: -LX_EFAULT, -LX_EINVAL (tv_sec < 0, tv_nsec outside
++ * [0, 1e9)), or 0 with *rel_ns, tv_sec capped so that a deadline of lkd_host_mono_ns() + *rel_ns fits. */
++int sig_read_timeout(uint64_t uts, int64_t *rel_ns);
+ 
+ #endif /* LKD_SIG_PRIV_H */
+diff --git a/lkd/src/sig/state.c b/lkd/src/sig/state.c
+index 1a18e80..ac054aa 100644
+--- a/lkd/src/sig/state.c
++++ b/lkd/src/sig/state.c
+@@ -202,6 +202,7 @@ void lkd_sig_task_exit(lkd_task *t)
+ 
+ void lkd_sig_proc_exit(lkd_task *t)
+ {
++    sig_sem_proc_exit(t);
+     struct lkd_sigproc *sp = sig_proc_peek(t->proc);
+     if (sp) {
+         sig_lock(sp);
+@@ -292,6 +293,7 @@ void lkd_sig_fork_child(lkd_task *t)
+     g_fork_sp = NULL;
+     g_fork_hand = NULL;
+     sig_ntsync_fork_child();
++    sig_sem_fork_child();
+     sig_futex_fork_child();
+     lkd_famsvc_fork_child();
+ }
+@@ -303,6 +305,7 @@ void lkd_sig_init(void)
+     sig_syscalls_register();
+     sig_futex_register();
+     sig_sfd_register();
++    sig_sem_register();
+     sig_send_init();
+     int e = lkd_famsvc_start();
+     if (e < 0) lkd_log("sig: family service not started (%d): cross-process signals answer ESRCH", e);
+diff --git a/lkd/src/sig/syscalls.c b/lkd/src/sig/syscalls.c
+index 4ba0985..6ef8f6a 100644
+--- a/lkd/src/sig/syscalls.c
++++ b/lkd/src/sig/syscalls.c
+@@ -84,12 +84,12 @@ LKD_SYSCALL(rt_sigpending)
+     return 0;
+ }
+ 
+-static int read_timeout(uint64_t uts, int64_t *rel_ns)
++int sig_read_timeout(uint64_t uts, int64_t *rel_ns)
+ {
+     struct lx_timespec ts;
+     if (lkd_user_read(uts, &ts, sizeof ts) < 0) return -LX_EFAULT;
+     if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -LX_EINVAL;
+-    if (ts.tv_sec > 100000000000ll) ts.tv_sec = 100000000000ll;
++    if (ts.tv_sec > 1000000000ll) ts.tv_sec = 1000000000ll; /* 31 years, so that the ns count fits */
+     *rel_ns = ts.tv_sec * 1000000000ll + ts.tv_nsec;
+     return 0;
+ }
+@@ -102,7 +102,7 @@ LKD_SYSCALL(rt_sigtimedwait)
+     uint64_t set;
+     if (lkd_user_read(uset, &set, sizeof set) < 0) return -LX_EFAULT;
+     int64_t rel = -1;
+-    if (uts) { int e = read_timeout(uts, &rel); if (e < 0) return e; }
++    if (uts) { int e = sig_read_timeout(uts, &rel); if (e < 0) return e; }
+     set &= ~LX_SIG_UNBLOCKABLE;
+     struct lkd_sigproc *sp = sig_proc(t->proc);
+     struct lx_siginfo info;
+diff --git a/lkd/tests/test_sig_sem.c b/lkd/tests/test_sig_sem.c
+new file mode 100644
+index 0000000..45570c5
+--- /dev/null
++++ b/lkd/tests/test_sig_sem.c
+@@ -0,0 +1,589 @@
++/* test_sig_sem.c: System V semaphores (sig module, src/sig/sem.c). Follows ipc/sem.c of Linux v6.12 and
++ * semget(2), semop(2), semctl(2): creation and lookup, all-or-nothing operations and their limits, the
++ * queue served oldest first, wait-for-zero, GETNCNT and GETZCNT, IPC_RMID ending waits, a signal and a
++ * timeout ending a wait, SEM_UNDO applied at process exit and after a host process was killed outright, a
++ * set shared across a host fork, a dead waiter dropped, and more waiters than 256. */
++#include <pthread.h>
++#include <signal.h>
++#include <sys/wait.h>
++
++#include "test_procfs_util.h"
++#include "famsvc.h"
++#include "sig.h"
++#include "task.h"
++
++#define K_PRIVATE 0
++#define K_CREAT 01000
++#define K_EXCL 02000
++#define K_NOWAIT 04000
++#define K_UNDO 0x1000
++#define K_RMID 0
++#define K_SET 1
++#define K_STAT 2
++#define K_INFO 3
++#define K_GETPID 11
++#define K_GETVAL 12
++#define K_GETALL 13
++#define K_GETNCNT 14
++#define K_GETZCNT 15
++#define K_SETVAL 16
++#define K_SETALL 17
++#define K_SEM_STAT 18
++#define K_SEM_INFO 19
++#define K_SEM_STAT_ANY 20
++
++struct sb { uint16_t num; int16_t op, flg; };
++struct perm { int32_t key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq, pad; uint64_t u1, u2; };
++struct ds { struct perm perm; int64_t otime; uint64_t u1; int64_t ctime; uint64_t u2, nsems, u3, u4; };
++struct info { int32_t semmap, semmni, semmns, semmnu, semmsl, semopm, semume, semusz, semvmx, semaem; };
++
++/* Guest scratch for syscall arguments: one 8 KiB area per caller, at 64 KiB into the scratch. */
++static void *area(int k) { return SB + 65536 + (size_t)k * 8192; }
++
++static int64_t sget(int32_t key, int nsems, int flg)
++{
++    return SC(T, semget, (uint64_t)(uint32_t)key, (uint64_t)(uint32_t)nsems, (uint64_t)(uint32_t)flg);
++}
++static int64_t ctl(int id, int num, int cmd, uint64_t arg)
++{
++    return SC(T, semctl, (uint64_t)(uint32_t)id, (uint64_t)(uint32_t)num, (uint64_t)(uint32_t)cmd, arg);
++}
++static int64_t val(int id, int num) { return ctl(id, num, K_GETVAL, 0); }
++
++/* n operations (num, op, flg triples) by task t with scratch k; rel_ns < 0: semop, else semtimedop */
++static int64_t ops_as(lkd_task *t, int k, int id, int64_t rel_ns, int n, const int16_t *o)
++{
++    struct sb *s = area(k);
++    for (int i = 0; i < n; i++) s[i] = (struct sb){ (uint16_t)o[3 * i], o[3 * i + 1], o[3 * i + 2] };
++    if (rel_ns < 0) return SC(t, semop, (uint64_t)(uint32_t)id, P(s), (uint64_t)n);
++    struct lx_timespec *ts = (void *)((char *)area(k) + 4096);
++    ts->tv_sec = rel_ns / 1000000000ll;
++    ts->tv_nsec = rel_ns % 1000000000ll;
++    return SC(t, semtimedop, (uint64_t)(uint32_t)id, P(s), (uint64_t)n, P(ts));
++}
++static int64_t op1(int id, int num, int op, int flg)
++{
++    const int16_t o[3] = { (int16_t)num, (int16_t)op, (int16_t)flg };
++    return ops_as(T, 0, id, -1, 1, o);
++}
++
++/* ---- a waiting thread ------------------------------------------------------------------------- */
++
++struct w {
++    pthread_t th;
++    lkd_task *t;
++    int k, id, n;
++    int64_t rel;
++    const int16_t *o; /* the caller's array, which outlives w_join */
++    _Atomic int started, done;
++    int64_t ret;
++};
++static void *w_main(void *p)
++{
++    struct w *w = p;
++    lkd_set_current(w->t);
++    atomic_store(&w->started, 1);
++    w->ret = ops_as(w->t, w->k, w->id, w->rel, w->n, w->o);
++    atomic_store(&w->done, 1);
++    return NULL;
++}
++/* rel_ns as in ops_as */
++static void w_launch(struct w *w, int k, int id, int n, const int16_t *o, int64_t rel_ns)
++{
++    memset(w, 0, sizeof *w);
++    w->t = fake_make_thread(T);
++    w->k = k; w->id = id; w->n = n; w->o = o; w->rel = rel_ns;
++    pthread_create(&w->th, NULL, w_main, w);
++    while (!atomic_load(&w->started)) usleep(100);
++}
++static void w_start(struct w *w, int k, int id, int n, const int16_t *o, int64_t rel_ns)
++{
++    w_launch(w, k, id, n, o, rel_ns);
++    usleep(30000); /* reach the sleep */
++}
++static void w_join(struct w *w) { pthread_join(w->th, NULL); }
++
++/* ---- creation and lookup ------------------------------------------------------------------------ */
++
++LT_TEST(get_rules)
++{
++    /* ksys_semget: nsems in [0, SEMMSL]; newary: a new set needs nsems > 0 */
++    LT_ERRNO(sget(K_PRIVATE, -1, 0600), LX_EINVAL);
++    LT_ERRNO(sget(K_PRIVATE, 32001, 0600), LX_EINVAL);
++    LT_ERRNO(sget(K_PRIVATE, 0, 0600), LX_EINVAL);
++    LT_ERRNO(sget(0x1250, 3, 0600), LX_ENOENT);
++    int id = (int)sget(0x1250, 3, K_CREAT | 0600);
++    LT_CHECK(id >= 0);
++    LT_ERRNO(sget(0x1250, 3, K_CREAT | K_EXCL | 0600), LX_EEXIST);
++    LT_ERRNO(sget(0x1250, 4, 0), LX_EINVAL); /* sem_more_checks */
++    LT_EQ(sget(0x1250, 0, 0), id);
++    LT_EQ(sget(0x1250, 2, K_CREAT | 0600), id);
++    int64_t p1 = sget(K_PRIVATE, 1, 0600), p2 = sget(K_PRIVATE, 1, 0600);
++    LT_CHECK(p1 >= 0 && p2 >= 0 && p1 != p2 && p1 != id);
++
++    struct ds *d = area(1);
++    memset(d, 0xab, sizeof *d);
++    LT_EQ(ctl(id, 0, K_STAT, P(d)), 0);
++    LT_EQ(d->perm.key, 0x1250);
++    LT_EQ(d->perm.mode, 0600);
++    LT_EQ(d->perm.uid, T->proc->cred.euid);
++    LT_EQ(d->perm.cuid, T->proc->cred.euid);
++    LT_EQ(d->nsems, 3);
++    LT_EQ(d->otime, 0);
++    LT_CHECK(d->ctime > 1700000000);
++    for (int i = 0; i < 3; i++) LT_EQ(val(id, i), 0);
++    LT_ERRNO(val(id, 3), LX_EINVAL);
++    LT_ERRNO(val(id, -1), LX_EINVAL);
++    LT_ERRNO(ctl(id, 0, 0x100 | K_STAT, P(d)), LX_EINVAL); /* x86-64 takes no IPC_64 flag */
++
++    /* IPC_SET keeps the other mode bits; another user is held to the mode, and only the owner removes */
++    d->perm.mode = 0640;
++    LT_EQ(ctl(id, 0, K_SET, P(d)), 0);
++    LT_EQ(ctl(id, 0, K_STAT, P(d)), 0);
++    LT_EQ(d->perm.mode, 0640);
++    d->perm.uid = (uint32_t)-1; /* ipc_update_perm: no valid uid, EINVAL */
++    LT_ERRNO(ctl(id, 0, K_SET, P(d)), LX_EINVAL);
++    LT_EQ(ctl(id, 0, K_STAT, P(d)), 0);
++    LT_EQ(d->perm.uid, T->proc->cred.euid);
++    d->perm.gid = (uint32_t)-1;
++    LT_ERRNO(ctl(id, 0, K_SET, P(d)), LX_EINVAL);
++    struct lkd_creds saved = T->proc->cred;
++    T->proc->cred.euid = 4242;
++    T->proc->cred.egid = 4242;
++    T->proc->cred.ngroups = 0;
++    T->proc->cred.cap_eff = 0;
++    LT_ERRNO(val(id, 0), LX_EACCES);
++    LT_ERRNO(op1(id, 0, 1, 0), LX_EACCES);
++    LT_ERRNO(sget(0x1250, 3, 0600), LX_EACCES);
++    LT_ERRNO(ctl(id, 0, K_RMID, 0), LX_EPERM);
++    T->proc->cred = saved;
++
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++    LT_ERRNO(val(id, 0), LX_EINVAL);
++    LT_ERRNO(op1(id, 0, 1, 0), LX_EINVAL);
++    LT_ERRNO(ctl(id, 0, K_RMID, 0), LX_EINVAL);
++    LT_ERRNO(sget(0x1250, 3, 0600), LX_ENOENT);
++    int again = (int)sget(0x1250, 3, K_CREAT | 0600);
++    LT_CHECK(again >= 0 && again != id); /* a new sequence number: the old id stays invalid */
++    LT_EQ(ctl(again, 0, K_RMID, 0), 0);
++    LT_EQ(ctl((int)p1, 0, K_RMID, 0), 0);
++    LT_EQ(ctl((int)p2, 0, K_RMID, 0), 0);
++}
++
++/* ---- operations --------------------------------------------------------------------------------- */
++
++LT_TEST(op_rules)
++{
++    int id = (int)sget(K_PRIVATE, 2, 0600);
++    LT_CHECK(id >= 0);
++    const int16_t big[3] = { 0, 1, 0 };
++    LT_ERRNO(ops_as(T, 0, id, -1, 0, big), LX_EINVAL);
++    LT_ERRNO(SC(T, semop, (uint64_t)id, P(area(0)), 501), LX_E2BIG); /* SEMOPM */
++    LT_ERRNO(op1(id, 2, 1, 0), LX_EFBIG);
++    LT_ERRNO(op1(-1, 0, 1, 0), LX_EINVAL);
++
++    LT_ERRNO(ctl(id, 0, K_SETVAL, 32768), LX_ERANGE);
++    LT_ERRNO(ctl(id, 0, K_SETVAL, (uint64_t)(uint32_t)-1), LX_ERANGE);
++    LT_EQ(ctl(id, 0, K_SETVAL, 2), 0);
++    LT_EQ(val(id, 0), 2);
++    LT_EQ(op1(id, 0, -1, 0), 0);
++    LT_EQ(val(id, 0), 1);
++    LT_EQ(ctl(id, 0, K_GETPID, 0), T->proc->pid);
++    LT_ERRNO(op1(id, 0, -2, K_NOWAIT), LX_EAGAIN);
++    LT_ERRNO(op1(id, 0, 0, K_NOWAIT), LX_EAGAIN); /* wait for zero on 1 */
++    LT_EQ(val(id, 0), 1);
++
++    /* all or nothing: the increment of semaphore 0 is undone when semaphore 1 would block */
++    const int16_t both[6] = { 0, 1, 0, 1, -1, K_NOWAIT };
++    LT_ERRNO(ops_as(T, 0, id, -1, 2, both), LX_EAGAIN);
++    LT_EQ(val(id, 0), 1);
++    /* operations apply in order: 1 + 5 - 6 = 0 succeeds */
++    const int16_t seq[6] = { 0, 5, 0, 0, -6, 0 };
++    LT_EQ(ops_as(T, 0, id, -1, 2, seq), 0);
++    LT_EQ(val(id, 0), 0);
++    /* SEMVMX */
++    LT_EQ(ctl(id, 0, K_SETVAL, 32767), 0);
++    LT_ERRNO(op1(id, 0, 1, 0), LX_ERANGE);
++    LT_EQ(val(id, 0), 32767);
++    /* the adjustment of SEM_UNDO stays within [-SEMAEM-1, SEMAEM] */
++    LT_EQ(op1(id, 0, -32767, K_UNDO), 0);
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    LT_ERRNO(op1(id, 0, -1, K_UNDO), LX_ERANGE);
++    LT_EQ(val(id, 0), 1);
++
++    /* SETALL checks every value first; GETALL */
++    uint16_t *a = area(1);
++    a[0] = 7; a[1] = 32768;
++    LT_ERRNO(ctl(id, 0, K_SETALL, P(a)), LX_ERANGE);
++    LT_EQ(val(id, 0), 1);
++    a[0] = 7; a[1] = 9;
++    LT_EQ(ctl(id, 0, K_SETALL, P(a)), 0);
++    a[0] = a[1] = 0;
++    LT_EQ(ctl(id, 0, K_GETALL, P(a)), 0);
++    LT_EQ(a[0], 7);
++    LT_EQ(a[1], 9);
++    LT_ERRNO(ctl(id, 0, K_GETALL, 8), LX_EFAULT);
++
++    /* semtimedop: a valid relative timeout, then EAGAIN when it passes */
++    struct sb *s = area(2);
++    struct lx_timespec *ts = (void *)((char *)area(2) + 4096);
++    s[0] = (struct sb){ 1, -10, 0 };
++    ts->tv_sec = 0; ts->tv_nsec = 1000000000;
++    LT_ERRNO(SC(T, semtimedop, (uint64_t)id, P(s), 1, P(ts)), LX_EINVAL);
++    ts->tv_sec = -1; ts->tv_nsec = 0;
++    LT_ERRNO(SC(T, semtimedop, (uint64_t)id, P(s), 1, P(ts)), LX_EINVAL);
++    const int16_t ten[3] = { 1, -10, 0 };
++    LT_ERRNO(ops_as(T, 0, id, 0, 1, ten), LX_EAGAIN);
++    int64_t t0 = lkd_host_mono_ns();
++    LT_ERRNO(ops_as(T, 0, id, 50000000ll, 1, ten), LX_EAGAIN);
++    int64_t dt = lkd_host_mono_ns() - t0;
++    LT_CHECK(dt >= 50000000ll && dt < 1000000000ll);
++    LT_EQ(val(id, 1), 9);
++    LT_EQ(ctl(id, 1, K_GETNCNT, 0), 0);
++
++    struct ds *d = area(3);
++    LT_EQ(ctl(id, 0, K_STAT, P(d)), 0);
++    LT_CHECK(d->otime > 1700000000);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++/* ---- the queue ---------------------------------------------------------------------------------- */
++
++LT_TEST(queue_order)
++{
++    int id = (int)sget(K_PRIVATE, 2, 0600);
++    LT_CHECK(id >= 0);
++    struct w a, b, z;
++    /* waiters are served oldest first, and a newcomer does not take a value meant for a waiter */
++    const int16_t dec[3] = { 0, -1, 0 };
++    w_start(&a, 1, id, 1, dec, -1);
++    w_start(&b, 2, id, 1, dec, -1);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 2);
++    LT_EQ(ctl(id, 0, K_GETZCNT, 0), 0);
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    usleep(30000);
++    LT_EQ(atomic_load(&a.done), 1);
++    LT_EQ(atomic_load(&b.done), 0);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 1);
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    LT_ERRNO(op1(id, 0, -1, K_NOWAIT), LX_EAGAIN);
++    w_join(&a); w_join(&b);
++    LT_EQ(a.ret, 0); LT_EQ(b.ret, 0);
++    LT_EQ(val(id, 0), 0);
++    LT_EQ(ctl(id, 0, K_GETPID, 0), b.t->proc->pid);
++
++    /* wait-for-zero */
++    LT_EQ(ctl(id, 0, K_SETVAL, 2), 0);
++    const int16_t zero[3] = { 0, 0, 0 };
++    w_start(&z, 3, id, 1, zero, -1);
++    LT_EQ(ctl(id, 0, K_GETZCNT, 0), 1);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 0);
++    LT_EQ(op1(id, 0, -2, 0), 0);
++    w_join(&z);
++    LT_EQ(z.ret, 0);
++    LT_EQ(ctl(id, 0, K_GETZCNT, 0), 0);
++
++    /* check_restart: completing a newer waiter unblocks an older one, both complete */
++    const int16_t take1[3] = { 1, -1, 0 };
++    const int16_t pass[6] = { 0, -1, 0, 1, 1, 0 };
++    w_start(&a, 1, id, 1, take1, -1);
++    w_start(&b, 2, id, 2, pass, -1);
++    LT_EQ(ctl(id, 1, K_GETNCNT, 0), 1);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 1);
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    w_join(&a); w_join(&b);
++    LT_EQ(a.ret, 0); LT_EQ(b.ret, 0);
++    LT_EQ(val(id, 0), 0);
++    LT_EQ(val(id, 1), 0);
++
++    /* SETVAL serves the queue too */
++    w_start(&a, 1, id, 1, dec, -1);
++    LT_EQ(ctl(id, 0, K_SETVAL, 1), 0);
++    w_join(&a);
++    LT_EQ(a.ret, 0);
++    LT_EQ(val(id, 0), 0);
++
++    /* IPC_RMID ends the waits with EIDRM */
++    w_start(&a, 1, id, 1, dec, -1);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++    w_join(&a);
++    LT_ERRNO(a.ret, LX_EIDRM);
++}
++
++struct intr { lkd_task *t; int delay_ms; };
++static void *intr_main(void *p)
++{
++    struct intr *a = p;
++    usleep((useconds_t)a->delay_ms * 1000);
++    lkd_sig_send_tid(a->t, a->t->proc->pid, a->t->tid, LX_SIGUSR1, NULL);
++    return NULL;
++}
++
++LT_TEST(signal_ends_wait)
++{
++    int id = (int)sget(K_PRIVATE, 1, 0600);
++    struct lx_sigaction h = { 0x6000, LX_SA_RESTORER | LX_SA_RESTART, 0x2000, 0 };
++    LT_EQ(SC(T, rt_sigaction, LX_SIGUSR1, P(&h), 0, 8), 0);
++    pthread_t th;
++    struct intr a = { T, 20 };
++    pthread_create(&th, NULL, intr_main, &a);
++    int64_t t0 = lkd_host_mono_ns();
++    /* semop is never restarted after a handler, even with SA_RESTART (signal(7)) */
++    LT_ERRNO(op1(id, 0, -1, 0), LX_EINTR);
++    int64_t dt = lkd_host_mono_ns() - t0;
++    pthread_join(th, NULL);
++    LT_CHECK(dt < 45000000);
++    printf("MEASURE semop interrupted after %.2f ms (signal sent at 20 ms)\n", dt / 1e6);
++    LT_EQ(lkd_signal_next(T), 1);
++    lkd_sig_set_mask(T, 0);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 0);
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    LT_EQ(val(id, 0), 1); /* nobody took it */
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++/* ---- processes ---------------------------------------------------------------------------------- */
++
++static void put64(int fd, int64_t v) { (void)!write(fd, &v, sizeof v); }
++static int64_t get64(int fd)
++{
++    int64_t v = -12345;
++    if (read(fd, &v, sizeof v) != (ssize_t)sizeof v) return -12345;
++    return v;
++}
++
++LT_TEST(undo_at_exit)
++{
++    int id = (int)sget(K_PRIVATE, 1, 0600);
++    LT_EQ(ctl(id, 0, K_SETVAL, 5), 0);
++    int pfd[2];
++    LT_EQ(pipe(pfd), 0);
++    fflush(NULL);
++    int64_t pid = SC(T, clone, LX_SIGCHLD, 0, 0, 0, 0);
++    if (pid == 0) {
++        alarm(20);
++        lkd_task *c = lkd_current();
++        const int16_t take[3] = { 0, -2, K_UNDO }, give[3] = { 0, 1, 0 }, twice[3] = { 0, -1, K_UNDO };
++        put64(pfd[1], ops_as(c, 1, id, -1, 1, take));
++        put64(pfd[1], ops_as(c, 1, id, -1, 1, give));
++        put64(pfd[1], ops_as(c, 1, id, -1, 1, twice));
++        SC(c, exit_group, 0);
++        int st = 0;
++        if (lkd_task_release(c, &st)) _exit(st);
++        _exit(99);
++    }
++    LT_CHECK(pid > 0);
++    LT_EQ(get64(pfd[0]), 0);
++    LT_EQ(get64(pfd[0]), 0);
++    LT_EQ(get64(pfd[0]), 0);
++    int32_t *status = area(1);
++    *status = -1;
++    LT_EQ(SC(T, wait4, (uint64_t)pid, P(status), 0, 0), pid);
++    LT_EQ(*status, 0);
++    /* 5 - 2 + 1 - 1 while it ran; its exit gives back the 3 taken with SEM_UNDO, not the 1 it gave */
++    LT_EQ(val(id, 0), 6);
++    LT_EQ(ctl(id, 0, K_GETPID, 0), pid);
++    close(pfd[0]); close(pfd[1]);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++LT_TEST(shared_across_fork)
++{
++    int id = (int)sget(K_PRIVATE, 2, 0600);
++    fflush(NULL);
++    pid_t c = lkd_fork_host(T, 0);
++    if (c == 0) {
++        alarm(20);
++        const int16_t wait0[3] = { 0, -1, 0 }, post1[3] = { 1, 1, 0 };
++        int64_t r = ops_as(T, 1, id, 5000000000ll, 1, wait0); /* posted by the parent */
++        int64_t r2 = ops_as(T, 1, id, -1, 1, post1);
++        _exit(r == 0 && r2 == 0 ? 0 : 10);
++    }
++    LT_CHECK(c > 0);
++    usleep(50000);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 1);
++    int64_t t0 = lkd_host_mono_ns();
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    const int16_t wait1[3] = { 1, -1, 0 };
++    LT_EQ(ops_as(T, 0, id, 5000000000ll, 1, wait1), 0);
++    printf("MEASURE semop round trip parent -> child -> parent %.1f us\n", (lkd_host_mono_ns() - t0) / 1e3);
++    int st = 0;
++    LT_EQ(waitpid(c, &st, 0), c);
++    LT_CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
++
++    /* a waiter whose host process died is dropped, not served */
++    fflush(NULL);
++    c = lkd_fork_host(T, 0);
++    if (c == 0) {
++        alarm(20);
++        const int16_t wait0[3] = { 0, -1, 0 };
++        ops_as(T, 1, id, -1, 1, wait0);
++        _exit(10);
++    }
++    LT_CHECK(c > 0);
++    usleep(50000);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 1);
++    kill(c, SIGKILL);
++    LT_EQ(waitpid(c, &st, 0), c);
++    LT_EQ(op1(id, 0, 1, 0), 0);
++    LT_EQ(val(id, 0), 1);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 0);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++/* A host process of the family that takes lockop on set id, writes the result to fd, then waits to be
++ * killed. */
++static pid_t spawn_holder(int id, const int16_t *lockop, int fd)
++{
++    fflush(NULL);
++    pid_t c = lkd_fork_host(T, 0);
++    if (c == 0) {
++        alarm(20);
++        put64(fd, ops_as(T, 1, id, -1, 1, lockop));
++        pause();
++        _exit(10);
++    }
++    return c;
++}
++
++/* exit_sem runs in do_exit (kernel/exit.c), before the process is a zombie: a SEM_UNDO lock comes back
++ * however its holder dies. Here the holder's host process is killed outright, so no exit hook runs. */
++LT_TEST(undo_after_host_kill)
++{
++    int id = (int)sget(K_PRIVATE, 1, 0600);
++    LT_EQ(ctl(id, 0, K_SETVAL, 1), 0);
++    const int16_t lockop[3] = { 0, -1, K_UNDO };
++    int pfd[2];
++    LT_EQ(pipe(pfd), 0);
++
++    /* a waiter already sleeps when the holder dies; nobody waits for the holder (it stays a zombie) */
++    pid_t c = spawn_holder(id, lockop, pfd[1]);
++    LT_CHECK(c > 0);
++    LT_EQ(get64(pfd[0]), 0);
++    LT_EQ(val(id, 0), 0);
++    struct w a;
++    w_start(&a, 2, id, 1, lockop, 5000000000ll);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 1);
++    int64_t t0 = lkd_host_mono_ns();
++    kill(c, SIGKILL);
++    w_join(&a);
++    int64_t dt = lkd_host_mono_ns() - t0;
++    LT_EQ(a.ret, 0);
++    LT_CHECK(dt < 1000000000ll);
++    printf("MEASURE waiter served %.1f ms after the holder's host was killed\n", dt / 1e6);
++    LT_EQ(val(id, 0), 0);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 0);
++    int st = 0;
++    LT_EQ(waitpid(c, &st, 0), c);
++    LT_CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
++    LT_EQ(op1(id, 0, 1, K_UNDO), 0); /* the waiter's process gives the lock back */
++    LT_EQ(val(id, 0), 1);
++
++    /* nobody waits when the holder dies: the next operation that would block applies its record first,
++     * an IPC_NOWAIT one too */
++    c = spawn_holder(id, lockop, pfd[1]);
++    LT_CHECK(c > 0);
++    LT_EQ(get64(pfd[0]), 0);
++    LT_EQ(val(id, 0), 0);
++    const int16_t trylock[3] = { 0, -1, K_UNDO | K_NOWAIT };
++    LT_ERRNO(ops_as(T, 0, id, -1, 1, trylock), LX_EAGAIN);
++    kill(c, SIGKILL);
++    siginfo_t si;
++    LT_EQ(waitid(P_PID, (id_t)c, &si, WEXITED | WNOWAIT), 0); /* dead, not reaped */
++    LT_EQ(ops_as(T, 0, id, -1, 1, trylock), 0);
++    LT_EQ(val(id, 0), 0);
++    LT_EQ(waitpid(c, &st, 0), c);
++    LT_EQ(op1(id, 0, 1, K_UNDO), 0);
++    LT_EQ(val(id, 0), 1);
++    close(pfd[0]); close(pfd[1]);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++/* Linux queues one blocked operation per task, with up to SEMOPM operations each (do_semtimedop) */
++LT_TEST(many_waiters)
++{
++    enum { N = 288 }; /* more than 256, under the 300 threads of a test process */
++    static struct w ws[N];
++    int id = (int)sget(K_PRIVATE, 2, 0600);
++    LT_CHECK(id >= 0);
++    const int16_t dec[3] = { 0, -1, 0 };
++    for (int i = 0; i < N; i++) w_launch(&ws[i], 8 + i, id, 1, dec, 20000000000ll);
++    for (int k = 0; k < 500 && ctl(id, 0, K_GETNCNT, 0) < N; k++) usleep(10000);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), N);
++    int done = 0;
++    for (int i = 0; i < N; i++) done += atomic_load(&ws[i].done);
++    LT_EQ(done, 0);
++    LT_EQ(ctl(id, 0, K_SETVAL, N), 0);
++    int ok = 0;
++    for (int i = 0; i < N; i++) {
++        w_join(&ws[i]);
++        ok += ws[i].ret == 0;
++    }
++    LT_EQ(ok, N);
++    LT_EQ(val(id, 0), 0);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 0);
++
++    /* SEMOPM operations queued at once: wait on semaphore 1, then add 1 to semaphore 0 499 times */
++    static int16_t big[3 * 500];
++    big[0] = 1; big[1] = -1; big[2] = 0;
++    for (int i = 1; i < 500; i++) { big[3 * i] = 0; big[3 * i + 1] = 1; big[3 * i + 2] = 0; }
++    struct w b;
++    w_start(&b, 8, id, 500, big, 20000000000ll);
++    LT_EQ(ctl(id, 1, K_GETNCNT, 0), 1);
++    LT_EQ(ctl(id, 0, K_GETNCNT, 0), 0);
++    LT_EQ(val(id, 0), 0);
++    LT_EQ(op1(id, 1, 1, 0), 0);
++    w_join(&b);
++    LT_EQ(b.ret, 0);
++    LT_EQ(val(id, 0), 499);
++    LT_EQ(val(id, 1), 0);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++/* ---- information -------------------------------------------------------------------------------- */
++
++LT_TEST(info_and_stat)
++{
++    int id = (int)sget(0x2310, 4, K_CREAT | 0600);
++    LT_CHECK(id >= 0);
++    struct info *in = area(1);
++    memset(in, 0, sizeof *in);
++    int64_t maxidx = ctl(0, 0, K_INFO, P(in));
++    LT_CHECK(maxidx >= id % 32768);
++    LT_EQ(in->semmsl, 32000);
++    LT_EQ(in->semopm, 500);
++    LT_EQ(in->semvmx, 32767);
++    LT_EQ(in->semaem, 32767);
++    LT_EQ(in->semusz, 20);
++    LT_EQ(in->semmni, 1024);
++    LT_EQ(in->semmns, 32768);
++    memset(in, 0, sizeof *in);
++    LT_EQ(ctl(0, 0, K_SEM_INFO, P(in)), maxidx);
++    LT_EQ(in->semusz, 1);  /* sets in use */
++    LT_EQ(in->semaem, 4);  /* semaphores in use */
++    struct ds *d = area(2);
++    LT_EQ(ctl(id % 32768, 0, K_SEM_STAT, P(d)), id);
++    LT_EQ(d->nsems, 4);
++    LT_EQ(ctl(id % 32768, 0, K_SEM_STAT_ANY, P(d)), id);
++    LT_EQ(ctl(id % 32768 + 7 * 32768, 0, K_SEM_STAT, P(d)), id); /* ipcid_to_idx keeps the low 15 bits */
++    LT_ERRNO(ctl(1023, 0, K_SEM_STAT, P(d)), LX_EINVAL);
++    LT_ERRNO(ctl(id, 0, K_STAT, 8), LX_EFAULT);
++    LT_ERRNO(ctl(id, 0, 99, 0), LX_EINVAL);
++    LT_EQ(ctl(id, 0, K_RMID, 0), 0);
++}
++
++int main(void)
++{
++    procfs_fixture();
++    if (!lkd_famsvc_dir()) { printf("SKIP no family directory\n"); return lt_finish(); }
++    LT_RUN(get_rules);
++    LT_RUN(op_rules);
++    LT_RUN(queue_order);
++    LT_RUN(signal_ends_wait);
++    LT_RUN(undo_at_exit);
++    LT_RUN(shared_across_fork);
++    LT_RUN(undo_after_host_kill);
++    LT_RUN(many_waiters);
++    LT_RUN(info_and_stat);
++    return lt_finish();
++}
+-- 
+2.54.0 (Apple Git-157)
+

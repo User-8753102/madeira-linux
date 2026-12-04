@@ -1,0 +1,47 @@
+From 14e9ea2d11fa2af8b835c7cfe0e97e25168eaa5a Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 12:58:20 +0100
+Subject: [PATCH 1/5] dxgi: report a plausible UMD version instead of ~0, as
+ DXVK does
+
+CheckInterfaceSupport reported ~0 as the user-mode driver version, as
+nothing Metal exposes maps to a Windows driver's version. Games parse
+it: Hunt: Showdown 1896 prints the four 16-bit fields as decimal, joins
+the digits and parses them with std::stoull. On ~0 that is
+65535655356553565535, above 2^64, so stoull throws std::out_of_range.
+DXVK hit the same crash and reports a made-up version since 02d8fa593b
+and 89087e6797.
+
+Report 35.0.15.8180 (0x00230000000f1ff4), the DriverVersion QWORD
+Wine's win32u writes under HKLM\Software\Microsoft\DirectX, so a game
+reading that key finds the same version. With the vendor spoofed to
+NVIDIA it reads as driver 581.80.
+
+(cherry picked from commit b7d97ee715fdfa8dc7ccd8c0ddbad7a22ac125f3)
+---
+ src/dxgi/dxgi_adapter.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index f0157d0..a6d9954 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -219,9 +219,13 @@ public:
+       hr = S_OK;
+ 
+     // We can't really reconstruct the version numbers
+-    // returned by Windows drivers from Metal
++    // returned by Windows drivers from Metal. Games parse
++    // this one and some crash on ~0 (Hunt: Showdown 1896),
++    // so report 35.0.15.8180, the made-up DriverVersion
++    // Wine's win32u writes under HKLM\Software\Microsoft\DirectX.
++    // DXVK makes one up too.
+     if (SUCCEEDED(hr) && umd_version)
+-      umd_version->QuadPart = ~0ull;
++      umd_version->QuadPart = 0x00230000000f1ff4ull;
+ 
+     if (FAILED(hr)) {
+       Logger::err("DXGI: CheckInterfaceSupport: Unsupported interface");
+-- 
+2.54.0 (Apple Git-157)
+

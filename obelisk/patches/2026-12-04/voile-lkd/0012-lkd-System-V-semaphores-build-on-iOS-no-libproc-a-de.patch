@@ -1,0 +1,45 @@
+From 18e66cdff931448647e4ab5199a9bcd438e5cb79 Mon Sep 17 00:00:00 2001
+From: Twenty <a436389272636@gmail.com>
+Date: Fri, 4 Dec 2026 12:23:56 +0100
+Subject: [PATCH 12/12] lkd: System V semaphores build on iOS (no libproc: a
+ dead host process is told by kill)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lkd/src/sig/sem.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/lkd/src/sig/sem.c b/lkd/src/sig/sem.c
+index 66aeb7e..882f73d 100644
+--- a/lkd/src/sig/sem.c
++++ b/lkd/src/sig/sem.c
+@@ -34,7 +34,10 @@
+  * futex and ntsync waits) bound the simultaneous waits too.
+  */
+ #include <fcntl.h>
++#include <TargetConditionals.h>
++#if !TARGET_OS_IPHONE
+ #include <libproc.h>
++#endif
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -194,10 +197,15 @@ static int64_t now_s(void) { return lkd_guest_clock_ns(LX_CLOCK_REALTIME) / 1000
+ static int host_dead(int32_t pid)
+ {
+     if (pid <= 0) return 0;
++#if TARGET_OS_IPHONE
++    /* iOS has no libproc. In Madeira's single host process a host pid never dies before the guest, so kill alone. */
++    return kill(pid, 0) < 0 && errno == ESRCH;
++#else
+     struct proc_bsdshortinfo si;
+     if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof si) == (int)sizeof si) return 0;
+     if (errno == ESRCH) return 1;
+     return kill(pid, 0) < 0 && errno == ESRCH;
++#endif
+ }
+ 
+ /* host_dead for the host process of a record or a waiter met in a walk: not this process, nor *alive,
+-- 
+2.54.0 (Apple Git-157)
+

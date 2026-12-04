@@ -1,0 +1,104 @@
+From bf276075a5069344e9a868025869c32729b67930 Mon Sep 17 00:00:00 2001
+From: Leon Marzoll <126802872+LeonMarzollDev@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 16:49:30 +0100
+Subject: [PATCH 1/2] neptune: Wake a queue Wait when its Signal is dispatched
+ instead of polling. (#12)
+
+A Wait that reaches the host before the Signal it waits for held its ring
+thread in usleep(200) polls. An engine that synchronizes several queues
+many times a frame (Unreal Engine 5 with async compute and a copy queue:
+about 65 Waits and 80 Signals a frame in Bodycam) then spent a fixed 16 to
+20 ms of every frame asleep in the host, whatever the resolution or the
+quality settings. The Wait now sleeps on a condition that every dispatched
+Signal broadcasts, in 200 us slices for a fence that reaches the value with
+no Signal dispatched here.
+
+Bodycam lobby at 1728x1117 on an M5 Max, D3DMetal: present fence wait 17 to
+23 ms a frame before, 7 to 9 ms after; 34 to 42 fps before, 79 to 82 after.
+
+(cherry picked from commit 4532c9a1bb47d78d7a8c6bf1c31043e1f8da969f)
+---
+ .../src/neptune/npt_overrides_d3d12_fence.c   | 30 +++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/virglrenderer/src/neptune/npt_overrides_d3d12_fence.c b/virglrenderer/src/neptune/npt_overrides_d3d12_fence.c
+index eadc29c..22507cd 100644
+--- a/virglrenderer/src/neptune/npt_overrides_d3d12_fence.c
++++ b/virglrenderer/src/neptune/npt_overrides_d3d12_fence.c
+@@ -18,6 +18,8 @@
+ #include "npt_profile.h"
+ 
+ #include <unistd.h>
++#include <pthread.h>
++#include <time.h>
+ 
+ #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12commandqueue.h"
+@@ -58,6 +60,21 @@ npt_d3d12_gate_reached(void *fence, uint64_t value)
+    return get(fence) >= value;
+ }
+ 
++/* A queue Wait that reaches the host before its Signal sleeps on this condition; every dispatched Signal wakes the
++ * waiters.  The Wait used to poll with usleep(200): Unreal Engine 5 synchronizes its graphics, compute and copy
++ * queues about 65 times a frame, and each poll kept that queue's ring thread asleep for 200 us or more after the
++ * Signal had already arrived. */
++static pthread_mutex_t npt_d3d12_signal_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t npt_d3d12_signal_cond = PTHREAD_COND_INITIALIZER;
++
++static void
++npt_d3d12_signal_wake(void)
++{
++   pthread_mutex_lock(&npt_d3d12_signal_mutex);
++   pthread_cond_broadcast(&npt_d3d12_signal_cond);
++   pthread_mutex_unlock(&npt_d3d12_signal_mutex);
++}
++
+ static HRESULT
+ npt_override_ID3D12CommandQueue_Signal(
+    struct npt_dispatch_context *dctx,
+@@ -69,6 +86,7 @@ npt_override_ID3D12CommandQueue_Signal(
+    if (NPT_SUCCEEDED(args->ret) && args->pFence) {
+       npt_feedback_fence_mark_signal(npt_context_from_dispatch(dctx),
+                                      args->pFence, args->Value);
++      npt_d3d12_signal_wake();
+    }
+    return args->ret;
+ }
+@@ -84,6 +102,7 @@ npt_override_ID3D12Fence_Signal(
+    if (NPT_SUCCEEDED(args->ret)) {
+       npt_feedback_fence_mark_signal(npt_context_from_dispatch(dctx),
+                                      args->_self, args->Value);
++      npt_d3d12_signal_wake();
+    }
+    return args->ret;
+ }
+@@ -96,6 +115,7 @@ npt_override_ID3D12Fence_Signal(
+  * not come within NPT_QUEUE_WAIT_UNSIGNALLED_NS may be queued behind this very Wait, and the backend gets the Wait
+  * then. */
+ #define NPT_QUEUE_WAIT_UNSIGNALLED_NS 100000000ll
++#define NPT_QUEUE_WAIT_SLICE_NS 200000l
+ 
+ /* Whether a Signal of at least value has reached the host for this fence: the latest one, not the highest, which after
+  * a rewind (Signal of a lower value) says nothing about the value being waited for.  A Signal still behind an older
+@@ -123,10 +143,16 @@ npt_override_ID3D12CommandQueue_Wait(
+    if (args->pFence && !npt_d3d12_gate_reached(args->pFence, args->Value)) {
+       struct npt_context *ctx = npt_context_from_dispatch(dctx);
+       const int64_t t0 = npt_profile_now_ns();
++      /* The fence can also reach the value with no Signal dispatched here (a Signal of another context, or a
++       * completion on the GPU), which wakes nobody: the wait is cut into slices so those are still seen. */
++      pthread_mutex_lock(&npt_d3d12_signal_mutex);
+       while (!npt_d3d12_fence_signal_dispatched(ctx, args->pFence, args->Value) &&
+              !npt_d3d12_gate_reached(args->pFence, args->Value) &&
+-             npt_profile_now_ns() - t0 < NPT_QUEUE_WAIT_UNSIGNALLED_NS)
+-         usleep(200);
++             npt_profile_now_ns() - t0 < NPT_QUEUE_WAIT_UNSIGNALLED_NS) {
++         struct timespec slice = { 0, NPT_QUEUE_WAIT_SLICE_NS };
++         pthread_cond_timedwait_relative_np(&npt_d3d12_signal_cond, &npt_d3d12_signal_mutex, &slice);
++      }
++      pthread_mutex_unlock(&npt_d3d12_signal_mutex);
+    }
+    args->ret = original(args->_self, args->pFence, args->Value);
+    return args->ret;
+-- 
+2.54.0 (Apple Git-157)
+

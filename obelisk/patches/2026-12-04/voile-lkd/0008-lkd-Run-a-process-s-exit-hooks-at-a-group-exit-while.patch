@@ -1,0 +1,175 @@
+From 52f77167aeea7b8053b5d40fa0211332a04bc759 Mon Sep 17 00:00:00 2001
+From: Zagrios <40181755+Zagrios@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 11:46:47 +0100
+Subject: [PATCH 08/12] lkd: Run a process's exit hooks at a group exit, while
+ other threads are still listed.
+
+lkd_task_release ran the modules' process exit hooks only for the last thread of a process. A process that ends by
+exit_group, or by a fatal signal, while other threads are still listed went straight to proc_die, and the engine ended
+the host process: no hook ran. Wine's processes have several threads and end that way: of those that end while a
+prefix is made, 1 or 2 ran the hooks. For the others, the sig module's hook never applied the process's SEM_UNDO
+records at its exit (they waited for the check that serves a killed process), never stopped its family service, and
+never released the ntsync slots its descriptors held (sig_ntsync_host_exit): every such exit left its slots
+allocated, with their inodes in the hash.
+
+The hooks now run when the process ends, after its last thread or at the group exit, once (exit_hooks_done, as
+zombie_done for the zombie record): a cohosted process whose group exit leaves its host process running releases its
+other threads later, and they find the hooks done.
+
+A thread of the ending process may still close an ntsync descriptor while the hook runs. nt_release took the
+descriptor out of the process's list, then released its slot under the table's lock alone: the hook, coming between
+the two, no longer saw the descriptor, and the slot kept its reference. Both now happen under the list's lock, which
+the hook holds too.
+
+test_sig_ntsync gets group_exit_releases: a forked guest process receives an event, makes a second thread and calls
+exit_group; the event is freed once its parent closes its own descriptor. It failed before. Creating a prefix with
+`wine cmd /c ver` under fexdarwin-run left 2 to 11 inodes named by two live ntsync slots when cmd returned (14 runs);
+none is left in 6 runs with this change.
+
+(cherry picked from commit 9027e99eb5b2542cb1b08eee7879182e1325500b)
+---
+ lkd/docs/status/ntsync.md   |  2 +-
+ lkd/src/sig/ntsync.c        |  4 +++-
+ lkd/src/task/task_priv.h    |  1 +
+ lkd/src/task/tasks.c        | 12 ++++++++++--
+ lkd/tests/test_sig_ntsync.c | 39 ++++++++++++++++++++++++++++++++++++-
+ 5 files changed, 53 insertions(+), 5 deletions(-)
+
+diff --git a/lkd/docs/status/ntsync.md b/lkd/docs/status/ntsync.md
+index 0bf6b88..b10197a 100644
+--- a/lkd/docs/status/ntsync.md
++++ b/lkd/docs/status/ntsync.md
+@@ -26,7 +26,7 @@ the objects, and waits and signals stay in the calling process.
+ 
+ - Unit test `tests/test_sig_ntsync.c`, following the kernel selftests: state and errors of each object, WAIT_ANY,
+   WAIT_ALL, alerts, wakes across threads, a signal ending a wait, sharing across a host fork and through anchors,
+-  release at host exit, slot reuse.
++  release at host exit and at a group exit, slot reuse.
+   - `EVENT_SET` 0.02 us ; create + close 1.4 us ; a signal ends a wait 3 to 4 ms after it is sent.
+ - Wine through fexdarwin (`tests/bench/winbench.c`):
+   - `WaitForSingleObject(0)` 11.8 → 0.35 us ;
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index 438a463..759fa4d 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -422,16 +422,18 @@ static void nt_release(lkd_fdobj *o)
+ {
+     struct nt_file *f = o->priv;
+     if (!f) return;
++    /* Out of the list and out of the slot under the list's lock: the process's exit, which another thread may run
++     * meanwhile (sig_ntsync_host_exit), then releases the slot there or leaves it to here, never neither. */
+     pthread_mutex_lock(&g_files_lock);
+     if (f->prev) f->prev->next = f->next;
+     else if (g_files == f) g_files = f->next;
+     if (f->next) f->next->prev = f->prev;
+-    pthread_mutex_unlock(&g_files_lock);
+     if (f->pid == getpid() && nt_map()) {
+         lock();
+         if (f->slot && f->slot <= NT_OBJS && obj(f->slot)->gen == f->gen) slot_put(f->slot);
+         unlock();
+     }
++    pthread_mutex_unlock(&g_files_lock);
+     close(f->anchor);
+     free(f);
+     o->priv = NULL;
+diff --git a/lkd/src/task/task_priv.h b/lkd/src/task/task_priv.h
+index 42b9117..b53a7ec 100644
+--- a/lkd/src/task/task_priv.h
++++ b/lkd/src/task/task_priv.h
+@@ -99,6 +99,7 @@ struct lkd_waitstate {
+     int cohosted;                  /* guest process living inside another process' host process */
+     int group_exit;                /* exit_group or fatal signal in progress */
+     int group_status;              /* wait status of the group exit */
++    int exit_hooks_done;           /* the modules' process exit hooks ran */
+     int zombie_done;               /* zombie record published */
+     int migrated;                  /* the process moved to another host process (exec of a vfork child) */
+     int exec_killing;              /* de_thread in progress */
+diff --git a/lkd/src/task/tasks.c b/lkd/src/task/tasks.c
+index 0a52517..ab3e514 100644
+--- a/lkd/src/task/tasks.c
++++ b/lkd/src/task/tasks.c
+@@ -779,8 +779,16 @@ int lkd_task_release(lkd_task *t, int *exit_status_out)
+         fam_unlock();
+     }
+     int host_exit = 0;
+-    if (last) lkd_hooks_proc_exit(t);
+-    if (last || group) host_exit = proc_die(t, status);
++    if (last || group) {
++        /* A group exit ends the process while other threads are still listed, and the host process with it: the
++         * modules release what the process holds now, once, as they do after its last thread. */
++        pthread_mutex_lock(&p->lock);
++        int hooks = !p->wait->exit_hooks_done;
++        p->wait->exit_hooks_done = 1;
++        pthread_mutex_unlock(&p->lock);
++        if (hooks) lkd_hooks_proc_exit(t);
++        host_exit = proc_die(t, status);
++    }
+ #ifdef LKD_MONO_PROCESS
+     /* Publish before removing the root from the live-task table: a concurrent
+      * last child must never observe the default status after root death. */
+diff --git a/lkd/tests/test_sig_ntsync.c b/lkd/tests/test_sig_ntsync.c
+index c085f0e..1d30039 100644
+--- a/lkd/tests/test_sig_ntsync.c
++++ b/lkd/tests/test_sig_ntsync.c
+@@ -1,7 +1,7 @@
+ /* test_sig_ntsync.c: /dev/ntsync (sig module, src/sig/ntsync.c). Follows the kernel selftests
+  * (tools/testing/selftests/drivers/ntsync/ntsync.c, Linux 6.14): object state and errors, NT_WAIT_ANY,
+  * NT_WAIT_ALL, alerts, wakes across threads, a signal ending a wait, sharing across a host fork and through
+- * SCM_RIGHTS anchors, and slots reused after close. */
++ * SCM_RIGHTS anchors, slots reused after close, and the release at a group exit. */
+ #include <pthread.h>
+ #include <sys/wait.h>
+ 
+@@ -480,6 +480,42 @@ LT_TEST(anchors_and_slot_reuse)
+     SC(T, close, (uint64_t)e);
+ }
+ 
++/* A process ends at exit_group while another of its threads is still there: its host process exits at once, and
++ * what it held is released as after a last thread. */
++LT_TEST(group_exit_releases)
++{
++    int ev = create_event(1, 0);
++    lkd_fdobj *o = lkd_fd_get(T, ev, NULL);
++    LT_CHECK(o != NULL);
++    int h[1];
++    LT_EQ(lkd_ntsync_export(o, h, 1), 1);
++    lkd_fdobj_put(o);
++    int h2 = dup(h[0]);
++    fflush(NULL);
++    int64_t pid = SC(T, clone, LX_SIGCHLD, 0, 0, 0, 0);
++    if (pid == 0) {
++        alarm(20);
++        lkd_task *c = lkd_current();
++        lkd_fdobj *in = NULL;
++        int ok = lkd_ntsync_import(h[0], &in) == 1;      /* the child holds a counted reference */
++        ok = ok && fake_make_thread(c) != NULL;
++        SC(c, exit_group, (uint64_t)(ok ? 0 : 1));
++        int st = 0;
++        if (lkd_task_release(c, &st)) _exit(st);
++        _exit(99);
++    }
++    LT_CHECK(pid > 0);
++    close(h[0]);
++    int32_t *status = area(1);
++    *status = -1;
++    LT_EQ(SC(T, wait4, (uint64_t)pid, P(status), 0, 0), pid);
++    LT_EQ(*status, 0);
++    LT_EQ(SC(T, close, (uint64_t)ev), 0);
++    lkd_fdobj *got = NULL;
++    LT_EQ(lkd_ntsync_import(h2, &got), 0);              /* freed: the child's reference went at its exit */
++    close(h2);
++}
++
+ int main(void)
+ {
+     procfs_fixture();
+@@ -494,5 +530,6 @@ int main(void)
+     LT_RUN(signal_ends_wait);
+     LT_RUN(shared_across_fork);
+     LT_RUN(anchors_and_slot_reuse);
++    LT_RUN(group_exit_releases);
+     return lt_finish();
+ }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,425 @@
+From 24c3a79553bfe3443b068c56fea3652b950cf1b5 Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:26:56 +0100
+Subject: [PATCH 04/12] lkd, fexdarwin: Give the guest the host's CPU clock.
+ (#28)
+
+Wine reads a Linux CPU's clock from cpuN/cpufreq/cpuinfo_max_freq, then from "cpu MHz" in /proc/cpuinfo. lkd had no cpufreq directory and put the TSC rate in "cpu MHz", so games saw FEX's TSC rate and some warned that the CPU was too slow.
+
+fexdarwin reads the highest CPU clock from the power manager's DVFS tables (the top state of every voltage-statesN-sram table, Hz up to M3, kHz from M4, the fastest wins) once per process and gives it to procfs. With it, cpuN/cpufreq has cpuinfo_max_freq and scaling_max_freq, and "cpu MHz" shows it; bogomips stays on the TSC. Without a table nothing changes.
+
+/sys/bus/clocksource/devices/clocksource0 is now the link to the clock source directory, as on Linux.
+
+(cherry picked from commit a79e2091a5d5a1461a7f08b40fcfe77b30cc2c07)
+---
+ fexdarwin/CMakeLists.txt       |  3 ++-
+ fexdarwin/src/DarwinCpuClock.c | 30 ++++++++++++++++++++++
+ fexdarwin/src/LkdShim.c        |  5 +++-
+ lkd/docs/status/procfs.md      |  4 +--
+ lkd/src/procfs/global.c        | 25 ++++++++++++++++--
+ lkd/src/procfs/lkd_procfs.h    |  6 +++++
+ lkd/src/procfs/node.c          |  4 +--
+ lkd/src/procfs/procfs_priv.h   |  3 ++-
+ lkd/src/procfs/sysfs.c         | 37 +++++++++++++++++++++-----
+ lkd/tests/test_procfs_global.c | 47 ++++++++++++++++++++++++++++++++++
+ 10 files changed, 149 insertions(+), 15 deletions(-)
+ create mode 100644 fexdarwin/src/DarwinCpuClock.c
+
+diff --git a/fexdarwin/CMakeLists.txt b/fexdarwin/CMakeLists.txt
+index 7e36de1..95a9df0 100644
+--- a/fexdarwin/CMakeLists.txt
++++ b/fexdarwin/CMakeLists.txt
+@@ -69,6 +69,7 @@ add_executable(fexdarwin-run
+   src/GuestMemory.cpp
+   src/ElfLoader.cpp
+   src/LinuxAbi.cpp
++  src/DarwinCpuClock.c
+   src/DarwinHostFeatures.cpp
+   src/DarwinSignalDelegator.cpp
+   src/DarwinSyscallHandler.cpp
+@@ -104,7 +105,7 @@ if (FEX_ASSERTIONS)
+   target_compile_definitions(fexdarwin-run PRIVATE ASSERTIONS_ENABLED=1)
+ endif()
+ target_compile_options(fexdarwin-run PRIVATE -Wall -Wno-trigraphs -Wno-deprecated-enum-enum-conversion -fno-strict-aliasing -fno-exceptions)
+-target_link_libraries(fexdarwin-run PRIVATE ${FEX_LIBS} pthread)
++target_link_libraries(fexdarwin-run PRIVATE ${FEX_LIBS} pthread "-framework IOKit")
+ # LKD holds weak default hooks and strong module code: force_load keeps the strong definitions.
+ target_link_options(fexdarwin-run PRIVATE -Wl,-force_load,${LKD_LIB})
+ # -force_load hides the library from ninja: declare it so a rebuilt liblkd.a relinks the host.
+diff --git a/fexdarwin/src/DarwinCpuClock.c b/fexdarwin/src/DarwinCpuClock.c
+new file mode 100644
+index 0000000..2f58d7b
+--- /dev/null
++++ b/fexdarwin/src/DarwinCpuClock.c
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: MIT
++// The host's highest CPU clock, for the guest's /proc/cpuinfo and cpufreq files (lkd_procfs_set_cpu_max_khz). Apple
++// silicon has no sysctl for it. The power manager's DVFS tables (IODeviceTree:/arm-io/pmgr) hold a (frequency,
++// millivolts) pair of 32-bit words per state, the fastest last. The CPU clusters' tables are voltage-statesN-sram, N
++// depending on the chip (5 for the P cores up to M4), in Hz up to M3 and in kHz from M4 on; the GPU's -sram tables are
++// in Hz and slower than the CPU. So the top state of every -sram table is taken in kHz by its size, and the fastest wins.
++// IORegistryEntryGetProperty needs no CoreFoundation, which a forked guest process, the first to ask, may not use.
++#include <IOKit/IOKitLib.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++uint32_t fexdarwin_cpu_max_khz(void) {
++  io_registry_entry_t pmgr = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/arm-io/pmgr");
++  uint32_t best = 0;
++  if (!pmgr) return 0;
++  for (unsigned n = 0; n < 64; n++) {
++    io_name_t name;
++    io_struct_inband_t buf;
++    uint32_t size = sizeof(buf);
++    snprintf(name, sizeof(name), "voltage-states%u-sram", n);
++    if (IORegistryEntryGetProperty(pmgr, name, buf, &size) != KERN_SUCCESS || size < 8) continue;
++    uint32_t top;
++    memcpy(&top, buf + (size & ~7u) - 8, 4);
++    uint32_t khz = top >= 100000000 ? top / 1000 : top;
++    if (khz >= 100000 && khz <= 10000000 && khz > best) best = khz;
++  }
++  IOObjectRelease(pmgr);
++  return best;
++}
+diff --git a/fexdarwin/src/LkdShim.c b/fexdarwin/src/LkdShim.c
+index bc2ca3e..39bf7e3 100644
+--- a/fexdarwin/src/LkdShim.c
++++ b/fexdarwin/src/LkdShim.c
+@@ -124,9 +124,11 @@ void fexdarwin_lkd_guard_close_all(void) {
+ }
+ 
+ // procfs (src/lkd/src/procfs/lkd_procfs.h): /proc/cpuinfo and /sys cache files are rendered from the CPUID the guest
+-// itself executes, which only the engine can answer. fexdarwin_cpuid is defined in LkdGlue.cpp.
++// itself executes, which only the engine can answer. fexdarwin_cpuid is defined in LkdGlue.cpp, fexdarwin_cpu_max_khz
++// (the clock of cpufreq and "cpu MHz") in DarwinCpuClock.c.
+ #include "../procfs/lkd_procfs.h"
+ extern int fexdarwin_cpuid(uint32_t leaf, uint32_t subleaf, int cpu, uint32_t out[4]);
++extern uint32_t fexdarwin_cpu_max_khz(void);
+ static int cpuid_trampoline(uint32_t leaf, uint32_t subleaf, int cpu, struct lkd_cpuid_regs* out) {
+   uint32_t r[4];
+   if (fexdarwin_cpuid(leaf, subleaf, cpu, r) != 0) return -1;
+@@ -135,4 +137,5 @@ static int cpuid_trampoline(uint32_t leaf, uint32_t subleaf, int cpu, struct lkd
+ }
+ void fexdarwin_lkd_register_cpuid(void) {
+   lkd_procfs_set_cpuid(cpuid_trampoline);
++  lkd_procfs_set_cpu_max_khz(fexdarwin_cpu_max_khz);
+ }
+diff --git a/lkd/docs/status/procfs.md b/lkd/docs/status/procfs.md
+index f4a5db2..860f55f 100644
+--- a/lkd/docs/status/procfs.md
++++ b/lkd/docs/status/procfs.md
+@@ -12,7 +12,7 @@ Date: 2026-10-02. Milestone 2 reached: `/proc`, `/sys` and `/dev` are served by
+ | `file.c` | `open` of the generated files (seq_file semantics: content produced at the first read and at any read at offset 0), file object, permissions |
+ | `pid.c` | all the files of `/proc/<pid>` and `task/<tid>`, access rules, `mem` object |
+ | `global.c` | cpuinfo, meminfo, uptime, loadavg, version, stat, filesystems, `/proc/sys` |
+-| `sysfs.c` | `/sys/devices/system/cpu` (online, possible, present, offline, kernel_max, cpuN/online, topology, cache), `clocksource0` |
++| `sysfs.c` | `/sys/devices/system/cpu` (online, possible, present, offline, kernel_max, cpuN/online, topology, cache, cpufreq), `clocksource0`, also as `/sys/bus/clocksource/devices/clocksource0` |
+ | `dev.c` | `/dev`: null, zero, full, random, urandom, tty, console, ptmx, pts, fd, stdin, stdout, stderr |
+ | `remote.c` | famsvc opcode 49 (`LKD_FAMSVC_OP_TASK_STATUS`), default backend, object on a received descriptor |
+ | `init.c` | mounts `/proc` (proc), `/sys` (sysfs), `/dev` (devtmpfs) |
+@@ -48,7 +48,7 @@ In the complete build (`cmake --build -- -k 0` then `tools/run_tests.sh`), the t
+ | number of blocks | `sysctl hw.logicalcpu` (18 on this Mac, MEASURED) |
+ | vendor_id, cpu family, model, stepping, fpu, cpuid level | CPUID 0 and 1 of the engine (FEX: `CPUID.cpp:429-448`) |
+ | model name | CPUID 0x80000002 to 4 per CPU (FEX: MIDR of the core, `CPUID.cpp:1121`) |
+-| cpu MHz, bogomips | CPUID 0x15: ecx*ebx/eax Hz; missing if eax is 0 (FEX divides by zero in that case) |
++| cpu MHz, bogomips | CPUID 0x15: ecx*ebx/eax Hz; missing if eax is 0 (FEX divides by zero in that case). cpu MHz is the host's highest clock instead when the engine gives it (`lkd_procfs_set_cpu_max_khz`), as cpufreq's `cpuinfo_max_freq` and `scaling_max_freq` |
+ | cache size | largest cache of CPUID 4, in KB |
+ | flags | bits of CPUID 1, 6, 7, 0xD, 0x10, 0x80000001, 0x80000007, 0x80000008, 0x8000000A, 0x8000001F, same table as FEX; always present: `art rep_good nopl xtopology cpuid tsc_known_freq`; `hypervisor` follows CPUID 1 ecx bit 31 (shown, not hidden) |
+ | physical id, siblings, core id, cpu cores, apicid | flat topology: one package, N cores, one thread each (like FEX); identical to `/sys/devices/system/cpu/cpuN/topology` |
+diff --git a/lkd/src/procfs/global.c b/lkd/src/procfs/global.c
+index d011688..957dfae 100644
+--- a/lkd/src/procfs/global.c
++++ b/lkd/src/procfs/global.c
+@@ -57,6 +57,24 @@ int pf_cpuid(uint32_t leaf, uint32_t sub, int cpu, struct lkd_cpuid_regs *r)
+     return fn(leaf, sub, cpu, r);
+ }
+ 
++static _Atomic(lkd_cpu_max_khz_fn) g_cpu_max_khz_fn;
++static _Atomic(int64_t) g_cpu_max_khz = -1;   /* -1: not asked yet */
++void lkd_procfs_set_cpu_max_khz(lkd_cpu_max_khz_fn fn)
++{
++    atomic_store(&g_cpu_max_khz_fn, fn);
++    atomic_store(&g_cpu_max_khz, -1);
++}
++uint32_t pf_cpu_max_khz(void)
++{
++    int64_t v = atomic_load(&g_cpu_max_khz);
++    if (v < 0) {
++        lkd_cpu_max_khz_fn fn = atomic_load(&g_cpu_max_khz_fn);
++        v = fn ? fn() : 0;
++        atomic_store(&g_cpu_max_khz, v);
++    }
++    return (uint32_t)v;
++}
++
+ int pf_inotify_present(void) { return lkd_syscall_owner(LKD_NR_inotify_init1) != NULL; }
+ 
+ /* ---- /proc/cpuinfo ----------------------------------------------------------------------------- */
+@@ -185,11 +203,13 @@ static void render_cpuinfo(struct pbuf *b)
+         if (on) { pb_puts(&flags, f->name); pb_putc(&flags, ' '); }
+     }
+ 
+-    /* TSC frequency, CPUID 0x15: ecx * ebx / eax Hz. Without it the lines are omitted. */
++    /* TSC frequency, CPUID 0x15: ecx * ebx / eax Hz. Without it the lines are omitted. "cpu MHz" is the host's
++     * highest clock when the engine knows it, as cpufreq's cpuinfo_max_freq; bogomips stays on the TSC. */
+     struct lkd_cpuid_regs r15;
+     pf_cpuid(0x15, 0, 0, &r15);
+     int have_freq = r15.eax != 0 && r15.ebx != 0 && r15.ecx != 0;
+     double hz = have_freq ? (double)r15.ecx * (double)r15.ebx / (double)r15.eax : 0;
++    uint32_t max_khz = pf_cpu_max_khz();
+ 
+     /* cache size: the largest cache reported by leaf 4, in KB. */
+     uint64_t cache_kb = 0;
+@@ -213,7 +233,8 @@ static void render_cpuinfo(struct pbuf *b)
+         pb_printf(b, "processor\t: %d\nvendor_id\t: %s\ncpu family\t: %u\nmodel\t\t: %u\nmodel name\t: %s\n", i,
+                   vendor[0] ? vendor : "unknown", fam, mod, name[0] ? name : "unknown");
+         pb_printf(b, "stepping\t: %u\n", stepping);
+-        if (have_freq) pb_printf(b, "cpu MHz\t\t: %.3f\n", hz / 1e6);
++        if (max_khz) pb_printf(b, "cpu MHz\t\t: %.3f\n", max_khz / 1e3);
++        else if (have_freq) pb_printf(b, "cpu MHz\t\t: %.3f\n", hz / 1e6);
+         if (cache_kb) pb_printf(b, "cache size\t: %llu KB\n", (unsigned long long)cache_kb);
+         /* flat topology: ncpu cores, one thread each (same view as /sys/devices/system/cpu/cpuN/topology) */
+         pb_printf(b, "physical id\t: 0\nsiblings\t: %d\ncore id\t\t: %d\ncpu cores\t: %d\napicid\t\t: %d\ninitial apicid\t: %d\n",
+diff --git a/lkd/src/procfs/lkd_procfs.h b/lkd/src/procfs/lkd_procfs.h
+index 26890ef..619bf21 100644
+--- a/lkd/src/procfs/lkd_procfs.h
++++ b/lkd/src/procfs/lkd_procfs.h
+@@ -22,6 +22,12 @@ struct lkd_cpuid_regs { uint32_t eax, ebx, ecx, edx; };
+ typedef int (*lkd_cpuid_fn)(uint32_t leaf, uint32_t subleaf, int cpu, struct lkd_cpuid_regs *out);
+ void lkd_procfs_set_cpuid(lkd_cpuid_fn fn);
+ 
++/* The host's highest CPU clock in kHz (the top bin of its fastest cores), 0 when unknown. Asked once per process, at
++ * the first read of a file that shows it: /proc/cpuinfo "cpu MHz" and /sys/devices/system/cpu/cpuN/cpufreq. Without a
++ * provider, "cpu MHz" comes from CPUID 0x15 and there is no cpufreq directory. */
++typedef uint32_t (*lkd_cpu_max_khz_fn)(void);
++void lkd_procfs_set_cpu_max_khz(lkd_cpu_max_khz_fn fn);
++
+ /* ---- Backend (tests replace it) --------------------------------------------------------------- */
+ 
+ /* Request of a file of another host process of the family, answered by its procfs (famsvc op
+diff --git a/lkd/src/procfs/node.c b/lkd/src/procfs/node.c
+index 9695a3b..eda39a6 100644
+--- a/lkd/src/procfs/node.c
++++ b/lkd/src/procfs/node.c
+@@ -318,7 +318,7 @@ static int step(lkd_task *t, const struct pf_node *dir, const char *name, struct
+             return pf_sys_cpu_lookup(-1, name, n);
+         return -LX_ENOENT;
+     }
+-    case PK_CPUN: case PK_TOPODIR: case PK_CACHEDIR: case PK_CACHEIDX: {
++    case PK_CPUN: case PK_TOPODIR: case PK_CACHEDIR: case PK_CACHEIDX: case PK_FREQDIR: {
+         *n = *dir;
+         return pf_sys_cpu_lookup(dir->kind, name, n);
+     }
+@@ -432,7 +432,7 @@ static int list_entry(lkd_task *t, const struct pf_node *dir, uint64_t i, char n
+         }
+         return 0;
+     }
+-    case PK_CPUN: case PK_TOPODIR: case PK_CACHEDIR: case PK_CACHEIDX:
++    case PK_CPUN: case PK_TOPODIR: case PK_CACHEDIR: case PK_CACHEIDX: case PK_FREQDIR:
+         return pf_sys_cpu_readdir(dir, i, name, dt);
+     case PK_DEVROOT: {
+         uint64_t ino;
+diff --git a/lkd/src/procfs/procfs_priv.h b/lkd/src/procfs/procfs_priv.h
+index 3daa3d7..df0471f 100644
+--- a/lkd/src/procfs/procfs_priv.h
++++ b/lkd/src/procfs/procfs_priv.h
+@@ -62,7 +62,7 @@ enum pf_kind {
+     PK_WCHAN, PK_CGROUP,
+     PK_HOSTPID,             /* LKD's own lkd_host_pid, not a Linux file */
+     /* /sys dynamic */
+-    PK_CPUN, PK_TOPODIR, PK_TOPO, PK_CACHEDIR, PK_CACHEIDX, PK_CACHEF,
++    PK_CPUN, PK_TOPODIR, PK_TOPO, PK_CACHEDIR, PK_CACHEIDX, PK_CACHEF, PK_FREQDIR, PK_FREQ,
+     /* /dev */
+     PK_DEVROOT, PK_DEVNODE, PK_DEVLNK,
+     /* remote-only requests (famsvc) */
+@@ -172,6 +172,7 @@ int64_t pf_boot_realtime_sec(void);          /* kern.boottime */
+ int64_t pf_boot_ns(void);                    /* ns since boot (CLOCK_MONOTONIC_RAW, the guest BOOTTIME) */
+ int pf_cpuid(uint32_t leaf, uint32_t sub, int cpu, struct lkd_cpuid_regs *r);
+ int pf_cpuid_available(void);
++uint32_t pf_cpu_max_khz(void);               /* lkd_procfs_set_cpu_max_khz, 0 when unknown */
+ int pf_inotify_present(void);
+ /* fs_get_root, fs_host_io and fs_stat_from_host: declared in lkd_fs.h (request procfs-4 point 1). */
+ 
+diff --git a/lkd/src/procfs/sysfs.c b/lkd/src/procfs/sysfs.c
+index 8a9b492..1a2e73c 100644
+--- a/lkd/src/procfs/sysfs.c
++++ b/lkd/src/procfs/sysfs.c
+@@ -2,12 +2,15 @@
+  *
+  * The CPU count is the host's (hw.logicalcpu). Cache geometry comes from the guest's CPUID leaf 4, so
+  * /sys and the CPUID instruction agree; without an engine CPUID provider there is no cache/ directory.
+- * Everything else under /sys is absent on purpose: /sys/devices/virtual (dmi/id), /sys/class, /sys/bus
+- * (pci) answer ENOENT, which is what a kernel without those devices answers (the EAC probes accept it,
++ * cpuN/cpufreq gives the host's highest clock when the engine knows it (lkd_procfs_set_cpu_max_khz).
++ * /sys/bus holds only the clock source's link, where Wine's wineboot looks before it trusts the TSC.
++ * Everything else under /sys is absent on purpose: /sys/devices/virtual (dmi/id), /sys/class, /sys/bus/pci
++ * answer ENOENT, which is what a kernel without those devices answers (the EAC probes accept it,
+  * reports/eac-probes-digest.md item 17).
+  *
+  * Linux references: drivers/base/cpu.c (online, possible, present, kernel_max), drivers/base/topology.c,
+- * drivers/base/cacheinfo.c, arch/x86/kernel/cpu/cacheinfo.c, lib/vsprintf.c (cpumask format).
++ * drivers/base/cacheinfo.c, arch/x86/kernel/cpu/cacheinfo.c, lib/vsprintf.c (cpumask format),
++ * drivers/cpufreq/cpufreq.c (cpuinfo_max_freq, scaling_max_freq), kernel/time/clocksource.c.
+  */
+ #include "procfs_priv.h"
+ 
+@@ -34,7 +37,15 @@ static const struct pf_tent t_system[] = {
+     { "clocksource", 'd', 0755, 0, t_cs, clocksource_present_fn }, { "cpu", 'd', 0755, 1, t_cpu }, { NULL },
+ };
+ static const struct pf_tent t_devices[] = { { "system", 'd', 0755, 0, t_system }, { NULL } };
+-const struct pf_tent pf_sys_root[] = { { "devices", 'd', 0755, 0, t_devices }, { NULL } };
++static const struct pf_tent t_bus_cs_devices[] = {
++    { "clocksource0", 'l', 0777, 0, NULL, NULL, "../../../devices/system/clocksource/clocksource0" },
++    { NULL },
++};
++static const struct pf_tent t_bus_cs[] = { { "devices", 'd', 0755, 0, t_bus_cs_devices }, { NULL } };
++static const struct pf_tent t_bus[] = { { "clocksource", 'd', 0755, 0, t_bus_cs }, { NULL } };
++const struct pf_tent pf_sys_root[] = {
++    { "bus", 'd', 0755, 0, t_bus, clocksource_present_fn }, { "devices", 'd', 0755, 0, t_devices }, { NULL },
++};
+ 
+ /* Topology and cache file names; node.sub is the index. */
+ enum { TF_CORE_ID, TF_PKG_ID, TF_DIE_ID, TF_CORE_SIB, TF_CORE_SIB_L, TF_THR_SIB, TF_THR_SIB_L, TF_PKG_CPUS,
+@@ -48,6 +59,8 @@ static const char *const g_cache[CF_N] = {
+     "id", "level", "type", "size", "coherency_line_size", "number_of_sets", "ways_of_associativity",
+     "physical_line_partition", "shared_cpu_map", "shared_cpu_list",
+ };
++static const char *const g_freq[] = { "cpuinfo_max_freq", "scaling_max_freq" };
++#define FREQ_N ((int)(sizeof g_freq / sizeof g_freq[0]))
+ 
+ static void leaf(struct pf_node *n, int kind, int sub)
+ {
+@@ -88,6 +101,10 @@ int pf_sys_cpu_lookup(int dirkind, const char *name, struct pf_node *n)
+         if (!strcmp(name, "online") && n->cpu > 0) { leaf(n, PK_TOPO, TF_ONLINE); return 0; }   /* cpu0 is not hotpluggable */
+         if (!strcmp(name, "topology")) { dirn(n, PK_TOPODIR); return 0; }
+         if (!strcmp(name, "cache") && pf_cache_count() > 0) { dirn(n, PK_CACHEDIR); return 0; }
++        if (!strcmp(name, "cpufreq") && pf_cpu_max_khz()) { dirn(n, PK_FREQDIR); return 0; }
++        return -LX_ENOENT;
++    case PK_FREQDIR:
++        for (int i = 0; i < FREQ_N; i++) if (!strcmp(name, g_freq[i])) { leaf(n, PK_FREQ, i); return 0; }
+         return -LX_ENOENT;
+     case PK_TOPODIR:
+         for (int i = 0; i < TF_N; i++) if (!strcmp(name, g_topo[i])) { leaf(n, PK_TOPO, i); return 0; }
+@@ -114,11 +131,12 @@ int pf_sys_cpu_readdir(const struct pf_node *dir, uint64_t i, char name[256], ui
+     uint8_t t = LX_DT_REG;
+     switch (dir->kind) {
+     case PK_CPUN: {
+-        const char *l[3]; int k = 0;
+-        uint8_t ty[3];
++        const char *l[4]; int k = 0;
++        uint8_t ty[4];
+         if (dir->cpu > 0) { l[k] = "online"; ty[k++] = LX_DT_REG; }
+         l[k] = "topology"; ty[k++] = LX_DT_DIR;
+         if (pf_cache_count() > 0) { l[k] = "cache"; ty[k++] = LX_DT_DIR; }
++        if (pf_cpu_max_khz()) { l[k] = "cpufreq"; ty[k++] = LX_DT_DIR; }
+         if (i < (uint64_t)k) { nm = l[i]; t = ty[i]; }
+         break;
+     }
+@@ -127,6 +145,7 @@ int pf_sys_cpu_readdir(const struct pf_node *dir, uint64_t i, char name[256], ui
+         if (i < (uint64_t)pf_cache_count()) { snprintf(name, 256, "index%d", (int)i); *dt = LX_DT_DIR; return 1; }
+         break;
+     case PK_CACHEIDX: if (i < CF_N) nm = g_cache[i]; break;
++    case PK_FREQDIR: if (i < (uint64_t)FREQ_N) nm = g_freq[i]; break;
+     }
+     if (!nm) return 0;
+     snprintf(name, 256, "%s", nm);
+@@ -169,6 +188,12 @@ int pf_sys_generate(const struct pf_node *n, struct pbuf *b)
+         case TF_THR_SIB_L: case TF_CORE_CPUS_L: put_map(b, self, ncpu, 1); return 0;
+         }
+         return -LX_EINVAL;
++    case PK_FREQ: {
++        uint32_t khz = pf_cpu_max_khz();
++        if (!khz) return -LX_ENOENT;
++        pb_printf(b, "%u\n", khz);
++        return 0;
++    }
+     case PK_CACHEF: {
+         struct lkd_cpuid_regs c;
+         if (pf_cpuid(4, (uint32_t)n->cidx, n->cpu, &c) != 0 || (c.eax & 31) == 0) return -LX_ENOENT;
+diff --git a/lkd/tests/test_procfs_global.c b/lkd/tests/test_procfs_global.c
+index 72cf1d0..c40c77b 100644
+--- a/lkd/tests/test_procfs_global.c
++++ b/lkd/tests/test_procfs_global.c
+@@ -43,6 +43,9 @@ static int fake_cpuid(uint32_t leaf, uint32_t sub, int cpu, struct lkd_cpuid_reg
+     return 0;
+ }
+ 
++static uint32_t fake_max_khz(void) { return 4512000; }
++static uint32_t no_max_khz(void) { return 0; }
++
+ LT_TEST(cpuinfo_from_cpuid)
+ {
+     lkd_procfs_set_cpuid(NULL);
+@@ -84,6 +87,17 @@ LT_TEST(cpuinfo_from_cpuid)
+     fake_cpuid(1, 0, 0, &r);
+     LT_CHECK(((r.ecx >> 31) & 1) && strstr(s, " hypervisor") != NULL);   /* the CPUID hypervisor bit is shown, not hidden */
+     free(s);
++    /* the host's highest clock, when the engine knows it; bogomips stays on the TSC */
++    lkd_procfs_set_cpu_max_khz(fake_max_khz);
++    s = slurp("/proc/cpuinfo", &len);
++    LT_CHECK(s && strstr(s, "stepping\t: 1\ncpu MHz\t\t: 4512.000\ncache size\t: 2048 KB\n") != NULL);
++    LT_CHECK(s && strstr(s, "bogomips\t: 3000.00\n") != NULL);
++    free(s);
++    lkd_procfs_set_cpu_max_khz(no_max_khz);
++    s = slurp("/proc/cpuinfo", &len);
++    LT_CHECK(s && strstr(s, "cpu MHz\t\t: 1500.000\n") != NULL);
++    free(s);
++    lkd_procfs_set_cpu_max_khz(NULL);
+ }
+ 
+ LT_TEST(meminfo_uptime_loadavg)
+@@ -370,17 +384,50 @@ LT_TEST(sys_cpu_tree)
+     s = slurp("/sys/devices/system/clocksource/clocksource0/current_clocksource", &len);
+     LT_STREQ(s, "tsc\n");
+     free(s);
++    /* and through the bus, where Wine's wineboot reads it */
++    s = slurp("/sys/bus/clocksource/devices/clocksource0/current_clocksource", &len);
++    LT_STREQ(s, "tsc\n");
++    free(s);
++    char lnk[128];
++    int64_t ln = rdlink("/sys/bus/clocksource/devices/clocksource0", lnk, sizeof lnk - 1);
++    LT_EQ(ln, 48);
++    if (ln > 0) { lnk[ln] = 0; LT_STREQ(lnk, "../../../devices/system/clocksource/clocksource0"); }
++    LT_EQ(glstat("/sys/bus/clocksource/devices/clocksource0", &st), 0);
++    LT_EQ(st.st_mode & LX_S_IFMT, LX_S_IFLNK);
++    /* cpufreq: only with the host's clock */
++    LT_ERRNO(gstat("/sys/devices/system/cpu/cpu2/cpufreq", &st), LX_ENOENT);
++    lkd_procfs_set_cpu_max_khz(no_max_khz);
++    LT_ERRNO(gstat("/sys/devices/system/cpu/cpu2/cpufreq", &st), LX_ENOENT);
++    lkd_procfs_set_cpu_max_khz(fake_max_khz);
++    LT_EQ(gstat("/sys/devices/system/cpu/cpu2/cpufreq", &st), 0);
++    LT_EQ(st.st_mode, LX_S_IFDIR | 0755);
++    cc = (int)listing("/sys/devices/system/cpu/cpu2", names, 160);
++    LT_CHECK(has(names, cc, "cpufreq") && has(names, cc, "cache") && has(names, cc, "topology") && has(names, cc, "online"));
++    cc = (int)listing("/sys/devices/system/cpu/cpu2/cpufreq", names, 160);
++    LT_EQ(cc, 4);                                                     /* ., .., cpuinfo_max_freq, scaling_max_freq */
++    s = slurp("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", &len);
++    LT_STREQ(s, "4512000\n");
++    free(s);
++    snprintf(want, sizeof want, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", n - 1);
++    s = slurp(want, &len);
++    LT_STREQ(s, "4512000\n");
++    free(s);
++    LT_ERRNO(gopen("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency", LX_O_RDONLY), LX_ENOENT);
++    lkd_procfs_set_cpu_max_khz(NULL);
+     /* absent on purpose: DMI, class, bus/pci (the EAC probes accept ENOENT) */
+     LT_ERRNO(gopen("/sys/devices/virtual/dmi/id/board_name", LX_O_RDONLY), LX_ENOENT);
+     LT_ERRNO(gopen("/sys/devices/virtual/dmi/id/product_name", LX_O_RDONLY), LX_ENOENT);
+     LT_ERRNO(gopen("/sys/devices/virtual/dmi/id/sys_vendor", LX_O_RDONLY), LX_ENOENT);
+     LT_ERRNO(gstat("/sys/class", &st), LX_ENOENT);
+     LT_ERRNO(gstat("/sys/bus/pci", &st), LX_ENOENT);
++    cc = (int)listing("/sys/bus", names, 160);
++    LT_EQ(cc, 3);                                                     /* ., .., clocksource */
+     LT_ERRNO(gopen("/proc/bus/pci/devices", LX_O_RDONLY), LX_ENOENT);
+     /* without a CPUID provider there is no cache description and no clock source claim */
+     lkd_procfs_set_cpuid(NULL);
+     LT_ERRNO(gstat("/sys/devices/system/cpu/cpu5/cache", &st), LX_ENOENT);
+     LT_ERRNO(gopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", LX_O_RDONLY), LX_ENOENT);
++    LT_ERRNO(gstat("/sys/bus", &st), LX_ENOENT);
+     lkd_procfs_set_cpuid(fake_cpuid);
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

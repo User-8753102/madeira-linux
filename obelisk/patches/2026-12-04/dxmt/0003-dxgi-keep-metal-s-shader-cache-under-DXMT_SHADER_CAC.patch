@@ -1,0 +1,94 @@
+From eda7759f58c3241b38c8f8314aefcc9abac2920d Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:12:44 +0100
+Subject: [PATCH 3/5] dxgi: keep metal's shader cache under
+ DXMT_SHADER_CACHE_PATH (#2)
+
+With an absolute DXMT_SHADER_CACHE_PATH, Metal's own cache goes to its com.apple.metal subfolder, so it stays per game and goes away with the game's folder. Native builds set it once, from CreateDXGIFactory2. Without the variable, nothing changes.
+
+(cherry picked from commit 7dbe57de9ce715459402011c6dcdb50a90e26176)
+---
+ docs/DEVELOPMENT.md       |  2 +-
+ src/dxgi/dxgi.cpp         | 19 +++++++++++++++++--
+ src/dxgi/dxgi_factory.cpp |  7 +++++++
+ 3 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/docs/DEVELOPMENT.md b/docs/DEVELOPMENT.md
+index 8c770d7..dc4c357 100644
+--- a/docs/DEVELOPMENT.md
++++ b/docs/DEVELOPMENT.md
+@@ -115,7 +115,7 @@ The following environment variables can be used for **debugging** purposes.
+ - `DXMT_LOG_LEVEL=none|error|warn|info|debug` Controls message logging.
+ - `DXMT_LOG_PATH=/some/directory` Changes path where log files are stored. Set to `none` to disable log file creation entirely, without disabling logging.
+ - `DXMT_SHADER_CACHE=0`: Disables the internal shader cache.
+-- `DXMT_SHADER_CACHE_PATH=/some/absolute/darwin/directory`: Path to internal shader cache files. Default to `$(getconf DARWIN_USER_CACHE_DIR)/dxmt/<executable name with extension>`.
++- `DXMT_SHADER_CACHE_PATH=/some/absolute/darwin/directory`: Path to internal shader cache files. Default to `$(getconf DARWIN_USER_CACHE_DIR)/dxmt/<executable name with extension>`. Metal's own shader cache is kept in its `com.apple.metal` subdirectory.
+ 
+ 
+ ### Logs
+diff --git a/src/dxgi/dxgi.cpp b/src/dxgi/dxgi.cpp
+index 02f8364..a108d6c 100644
+--- a/src/dxgi/dxgi.cpp
++++ b/src/dxgi/dxgi.cpp
+@@ -52,16 +52,31 @@ static void InitializeVendorExtensionNV() {
+   if (key3) RegCloseKey(key3);
+ };
+ 
+-static void InitializeMetalCachePath() {
++#endif
++
++void InitializeMetalCachePath() {
+   if (env::getEnvVar("DXMT_USE_DEFAULT_METAL_CACHE") == "1")
+     return;
+   // This is the framework cache (mainly for PSOs), not managed by DXMT
+-  auto metal_cache_path = str::format("dxmt/", env::getExeName(), "/com.apple.metal");
++  std::string metal_cache_path = env::getEnvVar("DXMT_SHADER_CACHE_PATH");
++  if (metal_cache_path.starts_with("/")) {
++    if (!metal_cache_path.ends_with('/'))
++      metal_cache_path += "/";
++    metal_cache_path += "com.apple.metal";
++  } else {
++#ifdef _WIN32
++    metal_cache_path = str::format("dxmt/", env::getExeName(), "/com.apple.metal");
++#else
++    // A native host process keeps Metal's default cache, which is per bundle identifier
++    return;
++#endif
++  }
+   if (!WMTSetMetalShaderCachePath(metal_cache_path.c_str())) {
+     Logger::info("Failed to set Metal cache path, fallback to system default");
+   }
+ }
+ 
++#ifdef _WIN32
+ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+                                LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index 18956a5..ff2052b 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -14,6 +14,8 @@ namespace dxmt {
+ Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
+                                    IDXGIFactory2 *pFactory, Config &config);
+ 
++void InitializeMetalCachePath();
++
+ class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory6> {
+ 
+ public:
+@@ -326,6 +328,11 @@ private:
+ 
+ extern "C" HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid,
+                                                 void **ppFactory) {
++#ifndef _WIN32
++  // Done in DllMain otherwise; a factory comes before any device
++  static std::once_flag metal_cache_init;
++  std::call_once(metal_cache_init, InitializeMetalCachePath);
++#endif
+   try {
+     MTLDXGIFactory* factory = new MTLDXGIFactory(Flags);
+     HRESULT hr = factory->QueryInterface(riid, ppFactory);
+-- 
+2.54.0 (Apple Git-157)
+
