@@ -6154,6 +6154,10 @@ struct LibraryMetrics: View {
     @State private var donatedMB = 0
     @State private var donorPoolMB = 0
     @State private var donorGuarded = 0
+    /// Wine Linux: LKD's donor and swap counters were found (ObeliskLinuxMetricsSample).
+    @State private var linuxDonorKnown = false
+    /// RAM + donated + swap: everything the game's memory occupies across the three tiers.
+    private var totalMB: Int { memory + donatedMB + swapFileMB }
     /// Half-second ticks; the figures change every `refresh` seconds (0.5, 1 or 2).
     private let ticks = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
     /// ml2021: one cell per figure. A fixed width per cell (the widest value it can show)
@@ -6200,9 +6204,10 @@ struct LibraryMetrics: View {
             result.append(Cell(id: "gpums", label: "GPU MS", value: gpu < 0 || gpuFrameMs <= 0 ? "–" : String(format: "%.1f", gpuFrameMs), width: 56))
         }
         if model.overlayFields.contains("RAM") { result.append(Cell(id: "ram", label: "MB", value: "\(memory)", width: 54)) }
-        if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
-            if donorPoolMB > 0 { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
+        if model.overlayFields.contains("Swap & donor") {
+            if donorPoolMB > 0 || linuxDonorKnown { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
             result.append(Cell(id: "swap", label: "SWAP", value: "\(swapFileMB)", width: 54))
+            result.append(Cell(id: "total", label: "TOTAL", value: "\(totalMB)", width: 58))
         }
         if model.overlayFields.contains("Battery"), battery >= 0 { result.append(Cell(id: "bat", label: "BAT", value: "\(battery)%", width: 50)) }
         if model.overlayFields.contains("Thermal") {
@@ -6335,7 +6340,17 @@ struct LibraryMetrics: View {
                     thermal = state
                 }
                 if model.overlayFields.contains("CPU") { cpu = cpuMeter.sample() }
-                if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
+                if model.overlayFields.contains("Swap & donor") && ObeliskLinuxSession.shared.isGameSession {
+                    // Wine Linux: LKD's own donor and swap counters, as the measurement log reads them.
+                    var m = ObeliskLinuxMetricsData()
+                    ObeliskLinuxMetricsSample(&m)
+                    linuxDonorKnown = m.lkd_counters & 1 != 0
+                    donatedMB = linuxDonorKnown ? Int(m.donor_used >> 20) : 0
+                    donorPoolMB = linuxDonorKnown ? Int(m.donor_total >> 20) : 0
+                    swapFileMB = m.lkd_counters & 2 != 0 ? Int(m.swap_disk >> 20) : 0
+                    donorGuarded = 0
+                } else if model.overlayFields.contains("Swap & donor") {
+                    linuxDonorKnown = false
                     var file: UInt64 = 0, donated: UInt64 = 0, pool: UInt64 = 0, guarded: UInt64 = 0
                     madeira_swap_overlay_stats(&file, &donated, &pool, &guarded)
                     swapFileMB = Int(file); donatedMB = Int(donated); donorPoolMB = Int(pool); donorGuarded = Int(guarded)
@@ -6373,14 +6388,15 @@ struct LibraryMetrics: View {
         if model.overlayFields.contains("RAM") { result.append("\(memory) MB") }
         // The memory games' code runs from; "FULL" once a DLL did not fit (JITPoolMeter).
         if model.overlayFields.contains("JIT memory") { result.append(JITPoolMeter.text(JITPoolMeter.current) ?? "JIT —") }
-        if model.overlayFields.contains("Swap & donor") && !ObeliskLinuxSession.shared.isGameSession {
+        if model.overlayFields.contains("Swap & donor") {
             // RAM above is the app's own footprint; donated memory is billed to the
             // extension's ledger, so it is shown beside it rather than added to it.
-            if donorPoolMB > 0 {
+            if donorPoolMB > 0 || linuxDonorKnown {
                 result.append(donorGuarded > 0 ? "Donated \(donatedMB)/\(donorPoolMB) MB (\(donorGuarded) guarded)"
                                                : "Donated \(donatedMB)/\(donorPoolMB) MB")
             }
             result.append("Swap \(swapFileMB) MB")
+            result.append("Total \(totalMB) MB")
         }
         if model.overlayFields.contains("Battery"), battery >= 0 { result.append("\(battery)%") }
         if model.overlayFields.contains("Thermal") {
