@@ -61,3 +61,25 @@ Staged with `tools/obelisk/stage-guest.py`.
 Not redistributed. Madeira downloads `voile-v26.3.0-25.tar.xz` from
 https://github.com/Zagrios/Voile/releases/tag/v26.3.0-25 and checks the SHA-256 in
 `runtime/linux-runtime.json`.
+
+## Update of 4 Dec 2026 (next build after 0.2.181-eac)
+
+`patches/2026-12-04/` brings the engine up to date with its upstreams. Each file is a `git format-patch`
+of one commit, applied in order on top of the trees above (after `lkd-swap-donor.patch` for voile-lkd).
+
+| Series | Applies to | Commits |
+|---|---|---|
+| `voile-lkd/` | voile-lkd tree above | Zagrios/voile-lkd `fae7981`, `44c6598`, `71e125a`, `a79e209`, `fe2c365`, `91eb487`, `312c23a`, `9027e99`, `e6564f9`, `6748f96`, then two iOS adaptations (no IOKit CPU clock, no libproc for System V semaphores) |
+| `neptune/` | Neptune tree above | Zagrios/neptune `4532c9a1`, `1d6e4d5c` (render server only) |
+| `dxmt/` | DXMT tree above | Zagrios/dxmt `b7d97ee7`, `4f71f845`, `7dbe57de`, `e89b74b1`, `93c5f163` |
+
+```sh
+git am ../obelisk/patches/2026-12-04/voile-lkd/*.patch     # in voile (commit the trees above first)
+git -C neptune am ../obelisk/patches/2026-12-04/neptune/*.patch
+git -C dxmt am ../obelisk/patches/2026-12-04/dxmt/*.patch
+```
+
+fexdarwin's iOS library also compiles `DarwinCpuClock.c` and `Ia32Syscall.cpp`
+(`obelisk-ios/ios/ObeliskHello/engine/CMakeLists.txt`). Not taken: Zagrios's FEXCore merge with FEX-Emu main
+(`ddb0f80`, `74318e9`, `b4d04c6`), the macOS window server changes (`wsd/wsd.m`), and Neptune's guest-side
+changes, which come with a newer Voile runtime.

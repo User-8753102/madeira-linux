@@ -1,0 +1,569 @@
+From ef79348f37a4495a210115ae5278b287f78dbbc7 Mon Sep 17 00:00:00 2001
+From: George Karangioules <203960550+gkaragioul@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 17:11:01 +0200
+Subject: [PATCH 07/12] fexdarwin: Serve int $0x80 set_thread_area, so Wine's
+ new WoW64 can give 32-bit code its TEB. (#5)
+
+Wine's new WoW64 runs 32-bit Windows programs in a 64-bit process. Each thread that runs 32-bit code gets a GDT TLS selector for its 32-bit TEB through a 32-bit set_thread_area made with int $0x80 from 64-bit code (alloc_fs_sel in dlls/ntdll/unix/signal_x86_64.c). On the Linux engine that call killed the process with SIGSEGV, as FEXCore raises #GP for int $0x80.
+DeliverGuestSignal recognizes the #GP of an int $0x80 (error code 0x402) whose eax asks for set_thread_area (243) or get_thread_area (244), and the kick safe point serves it (Ia32Syscall.cpp) on the thread's three TLS entries, GDT 12 to 14 of GuestThread::Gdt, as arch/x86/kernel/tls.c does: the descriptor is checked before an entry is allocated and its number written back, seg_not_present is EINVAL, lm is never set, LDT_empty and LDT_zero clear an entry, and DS, ES, FS or GS holding the changed selector follow the new base, or get the null selector and base 0 when the entry is cleared. The guarded host pages that the copies may open are closed afterwards, as at the end of an LKD system call. Any other int $0x80 keeps its #GP and SIGSEGV, as on a kernel without IA32 emulation, so Windows code gets the access violation Windows gives. A forked child keeps the entries; execve empties them and loads null DS, ES, FS and GS selectors. struct lx_user_desc is in lkd/include/lkd/abi_x64.h.
+Witness w39_wow64 (EXEC=1, LKD mode): wow64cpu's mode transfers, x87 in 32-bit mode, set_thread_area and get_thread_area with the tls.c rules, the reload of the %fs that holds an entry an int $0x80 from 32-bit code rewrites, SIGSEGV for int $0x80 getpid, and the TLS entry kept by fork and dropped by execve: 25/25. The other elf-x86_64 witnesses and lkd/check.sh give the same results as before.
+The other half of the TLS setup, the mov to %fs that Wine's 64-bit code makes before every return to 32-bit code, still raises SIGILL here. FEXCore makes that load itself from Zagrios/FEX adafce086 on, which fexdarwin builds against in a commit of its own, as it also changes the 64-bit games that run such loads. Until then, and until the Linux engine's Wine has its i386 modules (voile#3) and the WoW64 unix-call tables of wineobelisk and wineobeliskaudio (voile-wine#4), this runs no 32-bit program; 32-bit Direct3D has no GPU path on this engine yet.
+
+(cherry picked from commit 312c23a48fe7d2edc54bb8a852808beb175c6db0)
+---
+ fexdarwin/CMakeLists.txt         |   1 +
+ fexdarwin/include/Host.h         |   8 +
+ fexdarwin/src/GuestSignals.cpp   |  16 +-
+ fexdarwin/src/Ia32Syscall.cpp    | 151 +++++++++++++++++++
+ fexdarwin/src/LkdGlue.cpp        |   8 +
+ lkd/include/lkd/abi_x64.h        |  17 +++
+ tests/elf-x86_64/src/w39_wow64.c | 251 +++++++++++++++++++++++++++++++
+ 7 files changed, 448 insertions(+), 4 deletions(-)
+ create mode 100644 fexdarwin/src/Ia32Syscall.cpp
+ create mode 100644 tests/elf-x86_64/src/w39_wow64.c
+
+diff --git a/fexdarwin/CMakeLists.txt b/fexdarwin/CMakeLists.txt
+index 95a9df0..12f3acf 100644
+--- a/fexdarwin/CMakeLists.txt
++++ b/fexdarwin/CMakeLists.txt
+@@ -78,6 +78,7 @@ add_executable(fexdarwin-run
+   src/GuardAlias.cpp
+   src/GuardedLoadPatch.cpp
+   src/HitchLog.cpp
++  src/Ia32Syscall.cpp
+   src/LkdGlue.cpp
+   src/LkdLoader.cpp
+   src/LkdShim.c)
+diff --git a/fexdarwin/include/Host.h b/fexdarwin/include/Host.h
+index 01718fc..1c5dfaf 100644
+--- a/fexdarwin/include/Host.h
++++ b/fexdarwin/include/Host.h
+@@ -72,6 +72,7 @@ struct GuestThread {
+   unsigned RaceCount {};
+   std::atomic<bool> InLkd {false};         // inside lkd_syscall/lkd_signal_next: LKD checks pending signals on its way out
+   uint64_t FaultErr {}, FaultTrapNo {}, FaultAddr {}; // sigcontext err/trapno/cr2 of the pending synchronous fault
++  bool PendingIa32Syscall {}; // an int $0x80 to serve at the kick safe point (Ia32Syscall.cpp)
+   // Profile (FEXDARWIN_PROFILE): system calls of this thread, in all and per number. SysNr holds the counts of each
+   // number, then their nanoseconds inside LKD; the thread allocates it on its first profiled call.
+   std::atomic<uint64_t> SysCount {0}, SysNs {0};
+@@ -176,6 +177,13 @@ bool ArmWindowCanary(uint64_t HostAddr, size_t Bytes);
+ int64_t GuestRtSigreturn(GuestThread* T);
+ // Drop the translations of SMC-protected pages in [P, P + L) before the host writes there for the guest.
+ void PrepareGuestWrite(GuestThread* T, uint64_t P, uint64_t L);
++// Whether the int $0x80 a thread stopped at makes a 32-bit call fexdarwin serves: set_thread_area or get_thread_area
++// (Ia32Syscall.cpp).
++bool ServesIa32Syscall(const FEXCore::Core::CPUState& St);
++// Serves that call (LKD mode) and moves RIP past the int $0x80 (Ia32Syscall.cpp).
++void HandleIa32Syscall(GuestThread* T);
++// Empties the thread's set_thread_area entries, as execve does (Ia32Syscall.cpp).
++void ClearIa32TlsEntries(GuestThread* T);
+ 
+ // ---- tracing ----
+ void TraceLog(const char* Fmt, ...) __attribute__((format(printf, 1, 2)));
+diff --git a/fexdarwin/src/GuestSignals.cpp b/fexdarwin/src/GuestSignals.cpp
+index 05f723f..727c7fe 100644
+--- a/fexdarwin/src/GuestSignals.cpp
++++ b/fexdarwin/src/GuestSignals.cpp
+@@ -106,10 +106,18 @@ bool DarwinSignalDelegator::DeliverGuestSignal(GuestThread* T, ucontext_t* Uc, c
+   if (LkdEnabled()) {
+     // LKD owns the signal state: queue the forced signal, then let the kick trampoline run lkd_signal_next on the thread
+     // stack (handler frame, or death of the process for a blocked, ignored or default action).
+-    T->FaultErr = F.Err;
+-    T->FaultTrapNo = F.TrapNo;
+-    T->FaultAddr = F.Addr;
+-    lkd_fault(T->Task, F.Signal, F.SiCode, F.Addr, F.Err, F.TrapNo);
++    // An int $0x80 is Linux's 32-bit system call entry: FEXCore raises #GP for it with the error code of IDT vector
++    // 0x80, which no other instruction produces. The kick safe point serves set_thread_area and get_thread_area
++    // (Ia32Syscall.cpp); any other call keeps the #GP, as on a kernel without IA32 emulation.
++    const bool Int80 = F.Signal == Linux::L_SIGSEGV && F.TrapNo == Linux::TRAP_GP && F.Err == ((0x80u << 3) | 2);
++    if (Int80 && ServesIa32Syscall(St)) {
++      T->PendingIa32Syscall = true;
++    } else {
++      T->FaultErr = F.Err;
++      T->FaultTrapNo = F.TrapNo;
++      T->FaultAddr = F.Addr;
++      lkd_fault(T->Task, F.Signal, F.SiCode, F.Addr, F.Err, F.TrapNo);
++    }
+     Frame->SynchronousFaultData.FaultToTopAndGeneratedException = false;
+     Frame->InSyscallInfo = 0;
+     DarwinCtx::SetSp(Uc, Frame->ReturningStackLocation);
+diff --git a/fexdarwin/src/Ia32Syscall.cpp b/fexdarwin/src/Ia32Syscall.cpp
+new file mode 100644
+index 0000000..62c8068
+--- /dev/null
++++ b/fexdarwin/src/Ia32Syscall.cpp
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: MIT
++// int $0x80: Linux's 32-bit system call entry, which a kernel with IA32 emulation also serves for 64-bit code. Wine's
++// new WoW64 makes one call through it in every thread that runs 32-bit code: set_thread_area, which gives the thread's
++// 32-bit TEB a TLS entry of the GDT for %fs (alloc_fs_sel, dlls/ntdll/unix/signal_x86_64.c). FEXCore raises #GP for an
++// int it does not handle; DarwinSignalDelegator::DeliverGuestSignal takes the one of set_thread_area and
++// get_thread_area out of the fault path and the kick safe point calls HandleIa32Syscall. Any other int $0x80 keeps its
++// #GP and SIGSEGV, as on a kernel without IA32 emulation: Windows code gets the access violation Windows gives it.
++// The TLS entries live in the thread's GDT (GuestThread::Gdt), where FEXCore reads the descriptor of a selector that a
++// segment register loads. The calls follow arch/x86/kernel/tls.c.
++#include "Host.h"
++
++#include <lkd/abi_x64.h>
++#include <lkd/lkd.h>
++
++#include <FEXCore/Core/X86Enums.h>
++
++#include <cstdint>
++#include <cstring>
++
++extern "C" void fexdarwin_lkd_guard_close_all(void);
++
++namespace {
++using FEXCore::Core::CPUState;
++namespace X = FEXCore::X86State;
++
++constexpr uint32_t IA32_NR_set_thread_area = 243, IA32_NR_get_thread_area = 244;
++// arch/x86/include/asm/segment.h (64-bit): GDT entries 12 to 14 are the three TLS entries of a thread.
++constexpr int GDT_ENTRY_TLS_MIN = 12, GDT_ENTRY_TLS_MAX = 14;
++
++// LDT_empty and LDT_zero (asm/desc.h): either one clears the entry. Neither looks at lm or at the padding above it.
++bool ClearsEntry(const lx_user_desc& D) {
++  const uint32_t F = D.flags & (LX_USER_DESC_LM - 1);
++  return D.base_addr == 0 && D.limit == 0 &&
++         (F == 0 || F == (LX_USER_DESC_READ_EXEC_ONLY | LX_USER_DESC_SEG_NOT_PRESENT));
++}
++
++// tls_desc_okay: a descriptor that clears the entry, or a present 32-bit data or expand-down data segment (no 16-bit
++// segment, no code).
++bool TlsDescOkay(const lx_user_desc& D) {
++  if (ClearsEntry(D)) return true;
++  return (D.flags & LX_USER_DESC_SEG_32BIT) && LX_USER_DESC_CONTENTS(D.flags) <= 1 &&
++         !(D.flags & LX_USER_DESC_SEG_NOT_PRESENT);
++}
++
++bool IsFree(const CPUState::gdt_segment& S) {
++  static constexpr CPUState::gdt_segment Zero {};
++  return memcmp(&S, &Zero, sizeof S) == 0;
++}
++
++// fill_ldt (asm/desc.h): a present user data descriptor of privilege 3, accessed. lm is never set: a TLS selector
++// loaded into CS must not give 64-bit code.
++void FillDescriptor(CPUState::gdt_segment* S, const lx_user_desc& D) {
++  *S = {};
++  CPUState::SetGDTBase(S, D.base_addr);
++  CPUState::SetGDTLimit(S, D.limit & 0xF'FFFF);
++  S->Type = ((D.flags & LX_USER_DESC_READ_EXEC_ONLY) ? 0 : 2) | (LX_USER_DESC_CONTENTS(D.flags) << 2) | 1;
++  S->S = 1;
++  S->DPL = 3;
++  S->P = 1;
++  S->AVL = (D.flags & LX_USER_DESC_USEABLE) ? 1 : 0;
++  S->L = 0;
++  S->D = (D.flags & LX_USER_DESC_SEG_32BIT) ? 1 : 0;
++  S->G = (D.flags & LX_USER_DESC_LIMIT_IN_PAGES) ? 1 : 0;
++}
++
++// do_set_thread_area reloads DS, ES, FS and GS when they hold the changed entry's selector, so their bases follow the
++// new descriptor. A cleared entry no longer loads: the kernel's fixup leaves the null selector and base 0 in the
++// register (EX_TYPE_CLEAR_FS, asm_load_gs_index), loading __USER_DS first on processors whose null load keeps the base.
++void ReloadSegments(CPUState& St, int Idx, const CPUState::gdt_segment& S, bool Cleared) {
++  const uint16_t Selector = static_cast<uint16_t>((Idx << 3) | 3);
++  const uint32_t Base = Cleared ? 0 : CPUState::CalculateGDTBase(S);
++  auto Reload = [&](uint16_t& Sel, auto& Cached) {
++    if (Sel != Selector) return;
++    if (Cleared) Sel = 0;
++    Cached = Base; // zero-extended for FS and GS, as a load in 64-bit mode does
++  };
++  Reload(St.ds_idx, St.ds_cached);
++  Reload(St.es_idx, St.es_cached);
++  Reload(St.fs_idx, St.fs_cached);
++  Reload(St.gs_idx, St.gs_cached);
++}
++
++// do_set_thread_area for the calling thread: the descriptor is checked before an entry is allocated and its number
++// written back.
++int64_t SetThreadArea(GuestThread* T, uint32_t Ptr) {
++  lx_user_desc D;
++  if (lkd_user_read(Ptr, &D, sizeof D) != 0) return -LX_EFAULT;
++  if (!TlsDescOkay(D)) return -LX_EINVAL;
++  int Idx = static_cast<int32_t>(D.entry_number);
++  if (Idx == -1) {
++    for (int I = GDT_ENTRY_TLS_MIN; I <= GDT_ENTRY_TLS_MAX && Idx == -1; ++I) {
++      if (IsFree(T->Gdt[I])) Idx = I;
++    }
++    if (Idx == -1) return -LX_ESRCH;
++    const uint32_t Entry = static_cast<uint32_t>(Idx);
++    if (lkd_user_write(Ptr + offsetof(lx_user_desc, entry_number), &Entry, sizeof Entry) != 0) return -LX_EFAULT;
++  }
++  if (Idx < GDT_ENTRY_TLS_MIN || Idx > GDT_ENTRY_TLS_MAX) return -LX_EINVAL;
++  const bool Cleared = ClearsEntry(D);
++  if (Cleared) {
++    T->Gdt[Idx] = {};
++  } else {
++    FillDescriptor(&T->Gdt[Idx], D);
++  }
++  ReloadSegments(T->State->CurrentFrame->State, Idx, T->Gdt[Idx], Cleared);
++  return 0;
++}
++
++// do_get_thread_area and fill_user_desc: one TLS entry as set_thread_area takes it (an empty entry reads back as
++// read_exec_only and seg_not_present).
++int64_t GetThreadArea(GuestThread* T, uint32_t Ptr) {
++  lx_user_desc D;
++  if (lkd_user_read(Ptr + offsetof(lx_user_desc, entry_number), &D.entry_number, sizeof D.entry_number) != 0) {
++    return -LX_EFAULT;
++  }
++  const int Idx = static_cast<int32_t>(D.entry_number);
++  if (Idx < GDT_ENTRY_TLS_MIN || Idx > GDT_ENTRY_TLS_MAX) return -LX_EINVAL;
++  const auto& S = T->Gdt[Idx];
++  D.base_addr = CPUState::CalculateGDTBase(S);
++  D.limit = CPUState::CalculateGDTLimit(S);
++  D.flags = (S.D ? LX_USER_DESC_SEG_32BIT : 0) | (static_cast<uint32_t>(S.Type >> 2) << 1) |
++            ((S.Type & 2) ? 0 : LX_USER_DESC_READ_EXEC_ONLY) | (S.G ? LX_USER_DESC_LIMIT_IN_PAGES : 0) |
++            (S.P ? 0 : LX_USER_DESC_SEG_NOT_PRESENT) | (S.AVL ? LX_USER_DESC_USEABLE : 0) | (S.L ? LX_USER_DESC_LM : 0);
++  if (lkd_user_write(Ptr, &D, sizeof D) != 0) return -LX_EFAULT;
++  return 0;
++}
++} // namespace
++
++void ClearIa32TlsEntries(GuestThread* T) {
++  for (int I = GDT_ENTRY_TLS_MIN; I <= GDT_ENTRY_TLS_MAX; ++I) T->Gdt[I] = {};
++}
++
++// The 32-bit ABI: number in eax (the upper half of rax is ignored), arguments in ebx, ecx, edx, esi, edi, ebp.
++bool ServesIa32Syscall(const CPUState& St) {
++  const uint32_t Nr = static_cast<uint32_t>(St.gregs[X::REG_RAX]);
++  return Nr == IA32_NR_set_thread_area || Nr == IA32_NR_get_thread_area;
++}
++
++void HandleIa32Syscall(GuestThread* T) {
++  auto& St = T->State->CurrentFrame->State;
++  const uint32_t Nr = static_cast<uint32_t>(St.gregs[X::REG_RAX]);
++  const uint32_t A0 = static_cast<uint32_t>(St.gregs[X::REG_RBX]);
++  const int64_t Ret = Nr == IA32_NR_set_thread_area ? SetThreadArea(T, A0) : GetThreadArea(T, A0);
++  // The copies above may have opened guarded host pages, which LKD closes at the end of each of its system calls.
++  if (!T->GuardStepping) fexdarwin_lkd_guard_close_all();
++  if (G->Opt.Trace) {
++    TraceLog("[fexdarwin] tid %d int $0x80 nr %u (%#x) = %lld\n", T->Tid, Nr, A0, static_cast<long long>(Ret));
++  }
++  St.gregs[X::REG_RAX] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(Ret))); // sign-extended
++  St.rip += 2; // past cd 80: FEXCore reports the #GP at the instruction
++}
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index d15c91d..ecb3289 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -884,8 +884,12 @@ int LoadExecImage(GuestThread* T, const struct lkd_exec_image* Img) {
+   for (auto& R : St.gregs) R = 0;
+   St.rip = T->StartRip;
+   St.gregs[X::REG_RSP] = T->StartRsp;
++  // start_thread loads null DS, ES, FS and GS, whatever selectors the old image left there.
++  St.ds_idx = St.es_idx = St.fs_idx = St.gs_idx = 0;
++  St.ds_cached = St.es_cached = 0;
+   St.fs_cached = 0;
+   St.gs_cached = 0;
++  ClearIa32TlsEntries(T); // flush_thread: the new image starts without the old one's TLS entries
+   G->CTX->SetFlagsFromCompactedEFLAGS(Th, 0x202);
+   ResetGuestFpForHandler(Th); // FCW 0x37f, MXCSR 0x1f80, clean x87/SSE/AVX registers
+   St.callret_sp = reinterpret_cast<uint64_t>(Th->CallRetStackBase) + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4;
+@@ -1064,6 +1068,10 @@ extern "C" uint64_t fexdarwin_kick_safepoint(GuestThread* T) {
+     fprintf(stderr, "[fexdarwin] tid %d stopped in translated code at rip %#llx for LKD signal delivery\n", T->Tid,
+             (unsigned long long)T->State->CurrentFrame->State.rip);
+   }
++  if (T->PendingIa32Syscall) {
++    T->PendingIa32Syscall = false;
++    HandleIa32Syscall(T);
++  }
+   DeliverPendingSignals(T);
+   T->InLkd.store(false);
+   return G->Signals->LoopTopFillSRA();
+diff --git a/lkd/include/lkd/abi_x64.h b/lkd/include/lkd/abi_x64.h
+index f74d243..281fd20 100644
+--- a/lkd/include/lkd/abi_x64.h
++++ b/lkd/include/lkd/abi_x64.h
+@@ -801,6 +801,22 @@ struct lx_cap_data { uint32_t effective, permitted, inheritable; };
+ #define LX_ARCH_SET_CPUID 0x1012
+ #define LX_ARCH_CET_STATUS 0x3001
+ 
++/* set_thread_area, get_thread_area, modify_ldt: struct user_desc (asm/ldt.h). flags holds its bitfields from bit 0 in
++ * this order; the bits above lm are padding the kernel ignores. */
++struct lx_user_desc {
++    uint32_t entry_number;
++    uint32_t base_addr;
++    uint32_t limit;
++    uint32_t flags;
++};
++#define LX_USER_DESC_SEG_32BIT 0x01u
++#define LX_USER_DESC_CONTENTS(flags) (((flags) >> 1) & 3u) /* MODIFY_LDT_CONTENTS_DATA, _STACK, _CODE */
++#define LX_USER_DESC_READ_EXEC_ONLY 0x08u
++#define LX_USER_DESC_LIMIT_IN_PAGES 0x10u
++#define LX_USER_DESC_SEG_NOT_PRESENT 0x20u
++#define LX_USER_DESC_USEABLE 0x40u
++#define LX_USER_DESC_LM 0x80u
++
+ #define LX_FUTEX_WAIT 0
+ #define LX_FUTEX_WAKE 1
+ #define LX_FUTEX_FD 2
+@@ -1329,6 +1345,7 @@ _Static_assert(offsetof(struct lx_rt_sigframe, info) == 312, "rt_sigframe.info")
+ _Static_assert(sizeof(struct lx_rt_sigframe) == 440, "rt_sigframe");
+ _Static_assert(sizeof(struct lx_signalfd_siginfo) == 128, "signalfd_siginfo");
+ _Static_assert(sizeof(struct lx_clone_args) == LX_CLONE_ARGS_SIZE_VER2, "clone_args");
++_Static_assert(sizeof(struct lx_user_desc) == 16, "user_desc");
+ _Static_assert(sizeof(struct lx_timespec) == 16 && sizeof(struct lx_timeval) == 16, "time");
+ _Static_assert(sizeof(struct lx_itimerspec) == 32 && sizeof(struct lx_itimerval) == 32, "itimer");
+ _Static_assert(sizeof(struct lx_tms) == 32, "tms");
+diff --git a/tests/elf-x86_64/src/w39_wow64.c b/tests/elf-x86_64/src/w39_wow64.c
+new file mode 100644
+index 0000000..7259ea9
+--- /dev/null
++++ b/tests/elf-x86_64/src/w39_wow64.c
+@@ -0,0 +1,251 @@
++// Witness: 32-bit code in a 64-bit process, the way Wine's new WoW64 runs 32-bit Windows programs
++// (dlls/wow64cpu/cpu.c, dlls/ntdll/unix/signal_x86_64.c). Code segment 0x23 entered and left with wow64cpu's transfers
++// (iretq, ljmp through memory, lcall through memory as in CrossOver's Rosetta thunk, lretq), x87 code in 32-bit mode,
++// and int $0x80 set_thread_area from 64-bit code, which gives each thread's 32-bit TEB a GDT TLS selector for %fs
++// (alloc_fs_sel), with the checks of arch/x86/kernel/tls.c. Also get_thread_area, an entry cleared, the reload of a
++// segment register that holds the changed entry, the entry kept by a forked child and gone after an execve
++// (flush_thread), and SIGSEGV for any other int $0x80, as on a kernel without IA32 emulation.
++// Build with EXEC=1: the 32-bit code, its stack and the user_desc must be below 4 GiB. Linux guest only (int $0x80,
++// iretq to selector 0x23, an execve of itself): no WITNESS_HOSTED build.
++#include "rt.h"
++
++// 32-bit code and the 64-bit trampolines into it. call32(entry) enters 32-bit mode at entry with iretq on a stack below
++// 4 GiB; the 32-bit code stores its result in result32 and jumps back through far_ret64. call32_ljmp() enters with
++// ljmp *(%r14) instead, leaves with lcall (the 64-bit side pops the far return address), comes back with lretq and
++// leaves for good with ljmp.
++extern u32 call32(u64 entry);
++extern u32 call32_ljmp(void);
++extern char c32_x87[], c32_fs[], c32_fs_area[], c32_i80_end[];
++u32 sel32, desc32;
++u32 result32;
++__asm__(
++  ".text\n"
++  ".globl call32\n"
++  "call32:\n"
++  "  push %rbx\n  push %rbp\n  push %r12\n  push %r13\n  push %r14\n  push %r15\n"
++  "  mov %rsp, saved64(%rip)\n"
++  "  lea stack32_top(%rip), %rax\n"
++  "  pushq $0x2b\n  pushq %rax\n  pushfq\n  pushq $0x23\n  pushq %rdi\n"
++  "  iretq\n"
++  "ret64:\n"
++  "  mov saved64(%rip), %rsp\n"
++  "  mov result32(%rip), %eax\n"
++  "  pop %r15\n  pop %r14\n  pop %r13\n  pop %r12\n  pop %rbp\n  pop %rbx\n"
++  "  ret\n"
++  ".globl call32_ljmp\n"
++  "call32_ljmp:\n"
++  "  push %rbx\n  push %rbp\n  push %r12\n  push %r13\n  push %r14\n  push %r15\n"
++  "  mov %rsp, saved64(%rip)\n"
++  "  lea stack32_top(%rip), %rsp\n"
++  "  lea far_c32_lcall(%rip), %r14\n"
++  "  ljmp *(%r14)\n"
++  "back64_lcall:\n"
++  "  add $8, %esp\n"                       // the 32-bit CS:EIP the lcall pushed
++  "  pushq $0x23\n"
++  "  lea c32_after(%rip), %rax\n"
++  "  pushq %rax\n"
++  "  lretq\n"
++  ".code32\n"
++  ".globl c32_x87\n"
++  "c32_x87:\n"                             // 1 + 50000 additions with a square root each, then fistp: 50001
++  "  mov $50000, %ecx\n"
++  "  fld1\n"
++  "1:fld1\n"
++  "  faddp\n"
++  "  fld %st(0)\n"
++  "  fsqrt\n"
++  "  fstp %st(0)\n"
++  "  loop 1b\n"
++  "  fistpl result32\n"
++  "  ljmp *far_ret64\n"
++  ".globl c32_fs\n"
++  "c32_fs:\n"                              // %fs:0 through the selector in sel32, then the null selector again
++  "  movl sel32, %eax\n"
++  "  mov %ax, %fs\n"
++  "  movl %fs:0, %eax\n"
++  "  movl %eax, result32\n"
++  "  xor %eax, %eax\n"
++  "  mov %ax, %fs\n"
++  "  ljmp *far_ret64\n"
++  ".globl c32_fs_area\n"
++  "c32_fs_area:\n"                         // %fs loaded from sel32, int $0x80 set_thread_area(desc32), then %fs:0
++  "  movl sel32, %eax\n"
++  "  mov %ax, %fs\n"
++  "  movl $243, %eax\n"
++  "  movl desc32, %ebx\n"
++  "  int $0x80\n"
++  ".globl c32_i80_end\n"
++  "c32_i80_end:\n"
++  "  movl %fs:0, %eax\n"
++  "  movl %eax, result32\n"
++  "  xor %eax, %eax\n"
++  "  mov %ax, %fs\n"
++  "  ljmp *far_ret64\n"
++  "c32_lcall:\n"
++  "  movl $7, result32\n"
++  "  lcall *far_back64_lcall\n"
++  "c32_after:\n"
++  "  addl $35, result32\n"
++  "  ljmp *far_ret64\n"
++  ".code64\n"
++  ".data\n"
++  ".p2align 3\n"
++  "far_ret64: .long ret64\n .word 0x33\n"
++  "far_back64_lcall: .long back64_lcall\n .word 0x33\n"
++  "far_c32_lcall: .long c32_lcall\n .word 0x23\n"
++  ".bss\n"
++  ".p2align 4\n"
++  "stack32: .skip 16384\n"
++  "stack32_top:\n"
++  "saved64: .quad 0\n"
++  ".text\n");
++
++// 64-bit code that may fault: the signal handler goes on at the label after the instruction, so an engine that gets it
++// wrong gives FAIL lines instead of dying. int80_call(nr, arg) is int $0x80 with nr in eax and arg in ebx.
++extern char i80_at[], i80_end[];
++__asm__(".text\n"
++  ".globl int80_call\nint80_call: push %rbx\n mov %edi, %eax\n mov %esi, %ebx\n.globl i80_at\ni80_at: int $0x80\n"
++  ".globl i80_end\ni80_end: pop %rbx\n ret\n");
++i32 int80_call(u32 nr, u32 arg);
++
++#define SIGILL_ 4
++#define SIGSEGV_ 11
++#define SA_SIGINFO_ 4
++#define SA_RESTORER_ 0x04000000
++#define SA_NODEFER_ 0x40000000
++struct ksigaction { u64 handler, flags, restorer, mask; };
++struct stack_t_ { u64 sp; i32 flags; i32 pad; u64 size; };
++struct sigcontext_ { u64 r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags; u16 cs, gs, fs, ss; u64 err, trapno, oldmask, cr2, fpstate, reserved[8]; };
++struct ucontext_ { u64 flags, link; struct stack_t_ stack; struct sigcontext_ mc; u64 sigmask; };
++__asm__(".text\n.globl restorer\nrestorer:\n\tmovl $15, %eax\n\tsyscall\n");
++void restorer(void);
++
++static volatile int last_sig;
++static volatile u64 last_rip, last_err, last_trapno, resume_rip;
++static void on_fault(int sig, void* si, struct ucontext_* uc) {
++  (void)si;
++  last_sig = sig; last_rip = uc->mc.rip; last_err = uc->mc.err; last_trapno = uc->mc.trapno;
++  if (!resume_rip) {
++    puts_("FAIL unexpected signal "); put_dec(sig); puts_(" at rip "); put_hex(uc->mc.rip, 12); puts_("\n");
++    exit_group(3);
++  }
++  uc->mc.rip = resume_rip;
++}
++
++// struct user_desc (asm/ldt.h); flags 0x41 = seg_32bit | useable, as alloc_fs_sel passes.
++struct user_desc { u32 entry_number, base_addr, limit, flags; };
++static struct user_desc desc;
++static u32 teb_a = 0x7eb00001, teb_b = 0x7eb00002;
++
++static i32 int80(u32 nr, u32 arg) {
++  last_sig = 0; last_rip = 0; last_err = 0; last_trapno = 0; resume_rip = (u64)i80_end;
++  i32 r = int80_call(nr, arg);
++  resume_rip = 0;
++  return r;
++}
++enum { IA32_getpid = 20, IA32_set_thread_area = 243, IA32_get_thread_area = 244 };
++#define SYS_fork_ 57
++#define SYS_execve_ 59
++#define SYS_wait4_ 61
++
++// The limit is ~0, as alloc_fs_sel passes it; the descriptor keeps its low 20 bits.
++static i32 set_area(u32 entry, u32 base, u32 flags) {
++  desc = (struct user_desc){entry, base, 0xffffffffu, flags};
++  return int80(IA32_set_thread_area, (u32)(u64)&desc);
++}
++// Base of TLS entry e, or 0 when it is empty.
++static u32 tls_base(u32 e) {
++  desc = (struct user_desc){e, 0, 0, 0};
++  int80(IA32_get_thread_area, (u32)(u64)&desc);
++  return desc.base_addr;
++}
++
++// Exit status of a child that runs fn (fork), or of this program run again with one argument (fork and execve).
++static int child_status(int (*fn)(void)) {
++  i64 pid = sys0(SYS_fork_);
++  if (pid == 0) {
++    if (fn) exit_group(fn());
++    static const char* argv[] = {"/bin-exec/w39_wow64", "exec-child", 0};
++    sys3(SYS_execve_, (i64)argv[0], (i64)argv, 0);
++    exit_group(99);
++  }
++  int st = 0;
++  if (pid < 0 || sys4(SYS_wait4_, pid, (i64)&st, 0, 0) != pid || (st & 0x7f)) return -1;
++  return (st >> 8) & 0xff;
++}
++static u32 g_entry;
++static int forked_child(void) { return tls_base(g_entry) == (u32)(u64)&teb_a ? 7 : 9; }
++// The execve child (one argument): no TLS entry.
++static int exec_child(void) {
++  for (u32 e = 12; e <= 14; e++) if (tls_base(e)) return 9;
++  return 7;
++}
++
++static int run(void) {
++  puts_("w39_wow64: 32-bit code segment, WoW64 transfers, int $0x80 set_thread_area\n");
++  checkb("the witness runs below 4 GiB (EXEC=1)", (u64)&desc < (1ull << 32) && (u64)c32_x87 < (1ull << 32));
++  struct ksigaction sa = {(u64)on_fault, SA_SIGINFO_ | SA_RESTORER_ | SA_NODEFER_, (u64)restorer, 0};
++  sys4(SYS_rt_sigaction, SIGSEGV_, (i64)&sa, 0, 8);
++  sys4(SYS_rt_sigaction, SIGILL_, (i64)&sa, 0, 8);
++
++  check64("iretq into 32-bit code, x87 there, ljmp back", call32((u64)c32_x87), 50001);
++  check64("ljmp *(%r14) in, lcall out, lretq in, ljmp out", call32_ljmp(), 42);
++
++  // set_thread_area and get_thread_area as arch/x86/kernel/tls.c serves them.
++  check64("int $0x80 set_thread_area(-1) succeeds", (u64)(i64)set_area((u32)-1, (u32)(u64)&teb_a, 0x41), 0);
++  u32 entry = desc.entry_number;
++  checkb("it allocated a TLS entry of the GDT (12 to 14)", entry >= 12 && entry <= 14);
++  sel32 = (entry << 3) | 3;
++  check64("%fs:0 in 32-bit code reads the TEB", call32((u64)c32_fs), teb_a);
++
++  // A new thread reuses the selector with its own TEB (alloc_fs_sel(fs32_sel >> 3, teb)).
++  check64("set_thread_area(entry) rewrites it", (u64)(i64)set_area(entry, (u32)(u64)&teb_b, 0x41), 0);
++  check64("%fs:0 reads the new base", call32((u64)c32_fs), teb_b);
++
++  desc = (struct user_desc){entry, 0, 0, 0};
++  check64("get_thread_area succeeds", (u64)(i64)int80(IA32_get_thread_area, (u32)(u64)&desc), 0);
++  check64("get_thread_area: base", desc.base_addr, (u32)(u64)&teb_b);
++  check64("get_thread_area: limit", desc.limit, 0xfffff);
++  check64("get_thread_area: seg_32bit and useable", desc.flags, 0x41);
++
++  // int $0x80 from 32-bit code, while %fs holds the entry it rewrites: do_set_thread_area reloads %fs.
++  desc = (struct user_desc){entry, (u32)(u64)&teb_a, 0xffffffffu, 0x41};
++  desc32 = (u32)(u64)&desc;
++  resume_rip = (u64)c32_i80_end;
++  check64("int $0x80 set_thread_area in 32-bit code reloads the %fs that holds the entry", call32((u64)c32_fs_area), teb_a);
++  resume_rip = 0;
++
++  check64("seg_not_present is EINVAL", (u64)(i64)set_area(entry, (u32)(u64)&teb_a, 0x41 | 0x20), (u64)-22);
++  desc = (struct user_desc){(u32)-1, (u32)(u64)&teb_a, 0xffffffffu, 0x40}; // a 16-bit segment
++  check64("a 16-bit segment is EINVAL", (u64)(i64)int80(IA32_set_thread_area, (u32)(u64)&desc), (u64)-22);
++  check64("... checked before an entry is allocated and written back", desc.entry_number, 0xffffffffu);
++  check64("lm is accepted", (u64)(i64)set_area(entry, (u32)(u64)&teb_a, 0x41 | 0x80), 0);
++  desc = (struct user_desc){entry, 0, 0, 0};
++  int80(IA32_get_thread_area, (u32)(u64)&desc);
++  check64("... and not set (get_thread_area: no lm)", desc.flags, 0x41);
++  desc = (struct user_desc){entry, 0, 0, 0x80}; // LDT_zero, which ignores lm
++  check64("an all-zero descriptor with lm clears the entry",
++          (u64)(i64)int80(IA32_set_thread_area, (u32)(u64)&desc) | tls_base(entry), 0);
++  desc = (struct user_desc){entry, 0, 0, 0x28}; // LDT_empty: read_exec_only | seg_not_present
++  check64("an empty descriptor clears the entry", (u64)(i64)int80(IA32_set_thread_area, (u32)(u64)&desc), 0);
++  desc = (struct user_desc){entry, 0, 0, 0};
++  int80(IA32_get_thread_area, (u32)(u64)&desc);
++  check64("get_thread_area: the cleared entry reads back empty", ((u64)desc.base_addr << 32) | desc.flags, 0x28);
++  check64("an entry outside 12 to 14 is EINVAL", (u64)(i64)set_area(11, (u32)(u64)&teb_a, 0x41), (u64)-22);
++
++  int80(IA32_getpid, 0);
++  checkb("int $0x80 getpid: SIGSEGV at the int, #GP with IDT vector 0x80 (no IA32 emulation)",
++         last_sig == SIGSEGV_ && last_rip == (u64)i80_at && last_trapno == 13 && last_err == 0x402);
++
++  set_area((u32)-1, (u32)(u64)&teb_a, 0x41);
++  g_entry = desc.entry_number;
++  check64("a forked child keeps the TLS entry", (u64)child_status(forked_child), 7);
++  check64("after execve: no TLS entry", (u64)child_status(0), 7);
++  return finish("w39_wow64");
++}
++
++__attribute__((used, noreturn)) static void start_c(u64* initial_sp) {
++  exit_group(initial_sp[0] > 1 ? exec_child() : run());
++  __builtin_unreachable();
++}
++__asm__(".text\n.globl _start\n_start:\n\txor %ebp,%ebp\n\tmov %rsp,%rdi\n\tand $-16,%rsp\n\tcall start_c\n\thlt\n");
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,136 @@
+From d0cf2c3672a01a4268590638ae3152981bfa5574 Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:12:18 +0100
+Subject: [PATCH 2/5] dxmt: add dxgi.maxFrameLatency to cap the frames queued
+ ahead of the gpu (#1)
+
+dxgi.maxFrameLatency (1 to 16) lowers how many frames present lets the CPU queue ahead of the GPU, below what the app asks for with SetMaximumFrameLatency (3 by default). The cap is applied at the present boundary, so GetMaximumFrameLatency still returns what the app set. SetMaximumFrameLatency(0) now restores the default of 3, as on Windows.
+
+(cherry picked from commit 4f71f8456ff0bf461abc800b892234138e5d2ddf)
+---
+ docs/CUSTOMIZATION.md           |  6 +++++-
+ dxmt.conf                       | 10 ++++++++++
+ src/dxmt/dxmt_command_queue.cpp |  6 ++++++
+ src/dxmt/dxmt_command_queue.hpp | 17 ++++++++++++-----
+ 4 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/docs/CUSTOMIZATION.md b/docs/CUSTOMIZATION.md
+index b7b0fdc..962fdfc 100644
+--- a/docs/CUSTOMIZATION.md
++++ b/docs/CUSTOMIZATION.md
+@@ -11,4 +11,8 @@ Set environment variable `DXMT_METALFX_SPATIAL_SWAPCHAIN=1` to enable MetalFX sp
+ 
+ ### Metal Frame Pacing
+ 
+-`d3d11.preferredMaxFrameRate` can be set to enforce the application's frame pacing being controled by Metal. The value must be a factor of your display's refresh rate. (e.g. 15/30/40/60/120 is valid for a 120hz display).
+\ No newline at end of file
++`d3d11.preferredMaxFrameRate` can be set to enforce the application's frame pacing being controled by Metal. The value must be a factor of your display's refresh rate. (e.g. 15/30/40/60/120 is valid for a 120hz display).
++
++### Frame Latency
++
++`dxgi.maxFrameLatency` limits how many frames the CPU may queue ahead of the GPU, lowering what the application asks for with `SetMaximumFrameLatency` (3 by default). Set it to 1 to reduce input lag in GPU-bound games. The latency of a swap chain's waitable object, 1 by default, is left as is.
+diff --git a/dxmt.conf b/dxmt.conf
+index f283aa4..2476b07 100644
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -35,6 +35,16 @@
+ 
+ # d3d11.preferredMaxFrameRate = 60
+ 
++# Limits how many frames the CPU may queue ahead of the GPU. What the
++# application asks for with SetMaximumFrameLatency (3 by default) is
++# lowered to this value. Lower values reduce input lag in GPU-bound games,
++# 1 the most, but may cost some frame rate.
++# The latency of a swap chain's waitable object, 1 by default, is left as is.
++#
++# Supported values: Any integer between 1 and 16
++
++# dxgi.maxFrameLatency = 1
++
+ # Adjust MetalFX Sptial Upscaling factor.
+ # It is multiplied by source output width & height to get the
+ # final output resolution. 
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..dc0fad7 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -19,6 +19,8 @@
+ 
+ #include "dxmt_command_queue.hpp"
+ #include "Metal.hpp"
++#include "config/config.hpp"
++#include "dxgi.h"
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
+@@ -62,6 +64,10 @@ CommandQueue::CommandQueue(WMT::Device device) :
+   };
+   event = device.newSharedEvent();
+ 
++  int32_t latency_cap = Config::getInstance().getOption<int32_t>("dxgi.maxFrameLatency", 0);
++  if (latency_cap >= 1 && latency_cap <= DXGI_MAX_SWAP_CHAIN_BUFFERS)
++    max_latency_cap_ = latency_cap;
++
+   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
+ 
+   if (!env.empty()) {
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7..bebb506 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -33,6 +33,7 @@
+ #include "log/log.hpp"
+ #include "thread.hpp"
+ #include "util_cpu_fence.hpp"
++#include <algorithm>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+@@ -89,6 +90,7 @@ private:
+ };
+ 
+ constexpr uint32_t kCommandChunkCount = 32;
++constexpr uint32_t kDefaultMaxLatency = 3;
+ 
+ class CommandQueue;
+ 
+@@ -170,7 +172,10 @@ private:
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+   uint64_t encoder_seq = 1;
+   uint64_t frame_count = 0;
+-  uint32_t max_latency_ = 3;
++  // what the app asked for, which it reads back as is
++  uint32_t max_latency_ = kDefaultMaxLatency;
++  // dxgi.maxFrameLatency
++  uint32_t max_latency_cap_ = ~0u;
+ 
+   dxmt::thread encodeThread;
+   dxmt::thread finishThread;
+@@ -263,18 +268,20 @@ public:
+     frame_count++;
+     statistics.at(frame_count).reset();
+     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
+-    if (likely(frame_count > max_latency_)) {
++    uint32_t latency = std::min(max_latency_, max_latency_cap_);
++    if (likely(frame_count > latency)) {
+       auto t0 = clock::now();
+-      frame_latency_fence_.wait(frame_count - max_latency_);
++      frame_latency_fence_.wait(frame_count - latency);
+       auto t1 = clock::now();
+       statistics.at(frame_count).present_latency_interval += (t1 - t0);
+     }
+-    statistics.at(frame_count).latency = max_latency_;
++    statistics.at(frame_count).latency = latency;
+   }
+ 
+   uint32_t GetMaxLatency() { return max_latency_; }
+ 
+-  void SetMaxLatency(uint32_t value) { max_latency_ = value; };
++  // 0 restores the default, as it does on Windows
++  void SetMaxLatency(uint32_t value) { max_latency_ = value ? value : kDefaultMaxLatency; };
+ 
+   void
+   WaitCPUFence(uint64_t seq) {
+-- 
+2.54.0 (Apple Git-157)
+

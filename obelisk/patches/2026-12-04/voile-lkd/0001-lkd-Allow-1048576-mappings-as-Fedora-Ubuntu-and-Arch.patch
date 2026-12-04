@@ -1,0 +1,238 @@
+From d177cec32c655a12323b869e879abde886ccf666 Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 17:13:38 +0100
+Subject: [PATCH 01/12] lkd: Allow 1048576 mappings, as Fedora, Ubuntu and Arch
+ do, and say so when the limit is reached. (#9)
+
+Linux's default vm.max_map_count of 65530 can be reached by games that keep remapping and reprotecting memory. HELLDIVERS 2 was reported to hit it after about 80 minutes: the split of an mprotect failed with ENOMEM while Wine had already recorded the new protection, and the next jump into the page was a DEP fault that ended the game without a word in the log.
+
+An address space may now hold 1048576 VMAs (LKD_MAX_MAP_COUNT in mm.h), the value Fedora 39+, Ubuntu and Arch ship; SteamOS ships 2147483642. One helper, mm_map_count_over, holds Linux's checks for mm_split, mm_unmap_locked, mm_map_locked, do_mmap, remap_to and move_vma, which gains the check Linux makes before it moves a mapping, and it logs the first refusal of the process. /proc/sys/vm/max_map_count shows the value and procfs.md documents it.
+
+test_mm_misc goes past 65540 VMAs and checks that mmap, munmap and mprotect inside a VMA, and mremap(MREMAP_MAYMOVE | MREMAP_FIXED) still succeed there.
+
+(cherry picked from commit fae7981965de725e6f85c929df829b0656b84f37)
+---
+ lkd/docs/status/procfs.md      |  2 +-
+ lkd/src/include/mm.h           |  6 ++++++
+ lkd/src/mm/mm.c                | 15 ++++++++++-----
+ lkd/src/mm/mm_priv.h           |  3 +++
+ lkd/src/mm/remap.c             |  7 ++++++-
+ lkd/src/mm/sys.c               |  2 +-
+ lkd/src/procfs/global.c        |  2 +-
+ lkd/tests/test_mm_misc.c       | 33 +++++++++++++++++++++++++++++++++
+ lkd/tests/test_procfs_global.c |  2 +-
+ 9 files changed, 62 insertions(+), 10 deletions(-)
+
+diff --git a/lkd/docs/status/procfs.md b/lkd/docs/status/procfs.md
+index c8a35ea..f4a5db2 100644
+--- a/lkd/docs/status/procfs.md
++++ b/lkd/docs/status/procfs.md
+@@ -94,7 +94,7 @@ Not supported. `/dev/ptmx` exists with the Linux numbers (5:2, 0666) but `open`
+ 5. `uptime`, `btime`: CLOCK_BOOTTIME clock of the task module (Darwin's CLOCK_MONOTONIC_RAW); `btime` = now - uptime. `kern.boottime` differs by 8 s on this Mac (MEASURED: 32695.43 against 32687.00 s) and is not used, so that `btime`, `/proc/uptime` and `clock_gettime(CLOCK_BOOTTIME)` agree.
+ 6. `meminfo`: `Buffers`, `Dirty`, `Writeback`, `Slab`, `SReclaimable`, `SUnreclaim`, `KernelStack`, `PageTables`, `Shmem`, `Committed_AS`, `SwapCached` are 0 (no Darwin equivalent or no accounting). `MemAvailable` = free + inactive + speculative + purgeable, capped at `MemTotal`. `Cached` = file-backed pages, `AnonPages` = internal pages. `CommitLimit` = half of the memory + swap (`overcommit_memory` is 1: mm counts nothing).
+ 7. `/proc/stat`: per-CPU ticks from `host_processor_info` (100 Hz); `iowait`, `irq`, `softirq`, `steal`, `guest` are 0 because they do not exist under Darwin.
+-8. `/proc/sys`: writes refused (`-EACCES` for a non-root, logged `-EPERM` for root); the parameters are fixed. `pid_max` = `LKD_PID_MAX + 1` (larger than Linux's ceiling, it is the real limit of the family counter). `randomize_va_space` 0 (no ASLR). `overcommit_memory` 1. inotify limits 128 / 65536 / 16384 (not provided by net, `procfs-4.md` point 3).
++8. `/proc/sys`: writes refused (`-EACCES` for a non-root, logged `-EPERM` for root); the parameters are fixed. `pid_max` = `LKD_PID_MAX + 1` (larger than Linux's ceiling, it is the real limit of the family counter). `randomize_va_space` 0 (no ASLR). `overcommit_memory` 1. `max_map_count` = `LKD_MAX_MAP_COUNT` (`mm.h`), 1048576, the limit mm enforces: the value of Fedora 39+, Ubuntu and Arch, because long game sessions reach Linux's default of 65530 (SteamOS ships 2147483642). inotify limits 128 / 65536 / 16384 (not provided by net, `procfs-4.md` point 3).
+ 9. Another host process whose famsvc service does not answer within the timeout (5 s) gives `-EIO`; a vanished service `-ESRCH` (reading a dead process returns `-ESRCH`, like Linux, and the directory disappears at `wait4`).
+ 10. The `S` state of another host process comes from the registry (task: `R` except during wait4, nanosleep); `State:` read in the process itself is exact for its own threads. See `task-1.md` point 4.
+ 11. The `/proc` listings limit the registry to 1024 processes (size of task's registry); each entry rereads the list (O(n) per entry, not measured).
+diff --git a/lkd/src/include/mm.h b/lkd/src/include/mm.h
+index 0f487da..ee855ed 100644
+--- a/lkd/src/include/mm.h
++++ b/lkd/src/include/mm.h
+@@ -15,6 +15,12 @@
+ 
+ #include "task.h"
+ 
++/* vm.max_map_count: the VMAs one address space may hold. Linux's default, 65530 (DEFAULT_MAX_MAP_COUNT), is reached
++ * by games that keep remapping and reprotecting (HELLDIVERS 2 after about 80 minutes: the split of an mprotect failed
++ * with ENOMEM, Wine kept the new protection in its own table and the next jump into the page was a DEP fault).
++ * Fedora 39+, Ubuntu and Arch ship 1048576, SteamOS 2147483642. /proc/sys/vm/max_map_count shows it. */
++#define LKD_MAX_MAP_COUNT 1048576
++
+ struct lkd_fdobj;
+ struct lkd_mm; /* private to mm; one per address space, refcounted, shared by CLONE_VM threads */
+ typedef struct lkd_mm lkd_mm;
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+index 695de01..ebad2a2 100644
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -10,8 +10,6 @@
+ #include "mm_priv.h"
+ #include "lkd_fs.h"
+ 
+-#define MAX_MAP_COUNT 65530 /* sysctl vm.max_map_count default (include/linux/mm.h DEFAULT_MAX_MAP_COUNT) */
+-
+ static _Atomic uint64_t id_counter;
+ static uint64_t new_identity(void) { return ((uint64_t)getpid() << 24) | (atomic_fetch_add(&id_counter, 1) + 1); }
+ 
+@@ -315,11 +313,18 @@ void mm_merge_around(lkd_mm *mm, uint64_t start, uint64_t end)
+     mm_wunlock_same(mm);
+ }
+ 
++int mm_map_count_over(lkd_mm *mm, size_t more)
++{
++    if (mm->vt.n + more <= LKD_MAX_MAP_COUNT) return 0;
++    lkd_log_once("mm: %zu mappings: vm.max_map_count (%d) reached, ENOMEM", mm->vt.n, LKD_MAX_MAP_COUNT);
++    return 1;
++}
++
+ int mm_split(lkd_mm *mm, uint64_t addr)
+ {
+     mm_vma *v = vt_find(&mm->vt, addr);
+     if (!v || v->start == addr) return 0;
+-    if (mm->vt.n >= MAX_MAP_COUNT) return -LX_ENOMEM;
++    if (mm_map_count_over(mm, 1)) return -LX_ENOMEM;
+     mm_vma *n = mm_vma_clone(v);
+     if (!n) return -LX_ENOMEM;
+     n->start = addr;
+@@ -602,7 +607,7 @@ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *i
+     hiwater_before_unmap(mm, start, end);
+     mm->map_gen++;
+     /* Splitting in the middle of one VMA needs one more slot (do_vmi_align_munmap). */
+-    if (v->start < start && v->end > end && mm->vt.n >= MAX_MAP_COUNT) return -LX_ENOMEM;
++    if (v->start < start && v->end > end && mm_map_count_over(mm, 1)) return -LX_ENOMEM;
+     int r = mm_split(mm, start);
+     if (!r) r = mm_split(mm, end);
+     if (r) return r;
+@@ -793,7 +798,7 @@ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
+                      rq->bk && rq->bk->name ? rq->bk->name : rq->bk ? "a shared object" : "anonymous memory");
+         return -LX_EINVAL;
+     }
+-    if (mm->vt.n + 1 > MAX_MAP_COUNT) return -LX_ENOMEM;
++    if (mm_map_count_over(mm, 1)) return -LX_ENOMEM;
+     mm_vma *nv = calloc(1, sizeof *nv);
+     if (!nv) return -LX_ENOMEM;
+     nv->start = s;
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index 3b24c5b..98d7b40 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -375,6 +375,9 @@ void mm_guard_open_range(lkd_mm *mm, uint64_t gva, uint64_t len, int write); /*
+ void mm_host_cleanup(lkd_mm *mm, uint64_t start, uint64_t end); /* I1/I2 after VMAs left [start,end) */
+ int mm_fill(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e); /* zero or file content into [s,e) */
+ int mm_discard_range(lkd_mm *mm, const mm_vma *v, uint64_t s, uint64_t e); /* zero/refill, O(boundary) */
++/* vm.max_map_count (mm.h LKD_MAX_MAP_COUNT): 1 when `more` more VMAs would take the table past it, Linux's checks
++ * written as map_count + more > sysctl_max_map_count. The first refusal of the process is logged. */
++int mm_map_count_over(lkd_mm *mm, size_t more);
+ int mm_split(lkd_mm *mm, uint64_t addr);                         /* split the VMA containing addr at addr */
+ void mm_merge_around(lkd_mm *mm, uint64_t start, uint64_t end);  /* merge VMAs touching [start,end] */
+ int mm_range_mapped(lkd_mm *mm, uint64_t start, uint64_t end);   /* 1 if fully covered */
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+index ce21d4c..402e42c 100644
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -126,6 +126,9 @@ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint6
+                         uint64_t nw, uint64_t flags, struct mm_inval *iv)
+ {
+     (void)t;
++    /* map_count >= sysctl_max_map_count - 3: room for the new VMA and for the unmap of the old range, which may
++     * split one VMA into three */
++    if (mm_map_count_over(mm, 4)) return -LX_ENOMEM;
+     int hs = (v->vflags & VF_HOSTSHARED) != 0;
+     if (hs) {
+         if ((addr - nw) & (mm_hps - 1)) {
+@@ -213,7 +216,9 @@ static int64_t remap_to(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len
+     if (nw & (GP - 1)) return -LX_EINVAL;
+     if (new_len > mm_win.g_hi - mm_win.g_lo || nw < mm_win.g_lo || nw > mm_win.g_hi - new_len) return -LX_EINVAL;
+     if (addr + old_len > nw && nw + new_len > addr) return -LX_EINVAL;
+-    if (mm->vt.n + 2 >= 65530 - 3) return -LX_ENOMEM;
++    /* (map_count + 2) >= sysctl_max_map_count - 3: the unmaps below may add one VMA each, then move_vma wants
++     * four free slots */
++    if (mm_map_count_over(mm, 6)) return -LX_ENOMEM;
+     int r;
+     if (flags & LX_MREMAP_FIXED) {
+         if ((r = mm_unmap_locked(mm, nw, nw + new_len, iv))) return r;
+diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
+index 5476be5..cea5874 100644
+--- a/lkd/src/mm/sys.c
++++ b/lkd/src/mm/sys.c
+@@ -114,7 +114,7 @@ static int64_t do_mmap(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t len, uin
+     uint64_t alen = GP_ALIGN(len);
+     if (!alen) return -LX_ENOMEM;
+     if ((off >> 12) + (alen >> 12) < (off >> 12)) return -LX_EOVERFLOW;
+-    if (mm->vt.n > 65530) return -LX_ENOMEM;
++    if (mm_map_count_over(mm, 0)) return -LX_ENOMEM;   /* map_count > sysctl_max_map_count */
+     uint32_t type = flags & LX_MAP_TYPE;
+     int hostshared = type == LX_MAP_SHARED || type == LX_MAP_SHARED_VALIDATE;
+     uint64_t span = mm_win.g_hi - mm_win.g_lo;
+diff --git a/lkd/src/procfs/global.c b/lkd/src/procfs/global.c
+index 07395ea..d011688 100644
+--- a/lkd/src/procfs/global.c
++++ b/lkd/src/procfs/global.c
+@@ -426,7 +426,7 @@ static void render_sfile(int sub, struct pbuf *b)
+         break;
+     }
+     case SF_OVERCOMMIT: pb_puts(b, "1\n"); break;                     /* mm does no commit accounting: always */
+-    case SF_MAX_MAP_COUNT: pb_puts(b, "65530\n"); break;              /* mm.c MAX_MAP_COUNT */
++    case SF_MAX_MAP_COUNT: pb_printf(b, "%d\n", LKD_MAX_MAP_COUNT); break; /* the limit mm enforces (mm.h) */
+     case SF_MMAP_MIN_ADDR: pb_puts(b, "65536\n"); break;              /* mm window.c min_addr */
+     case SF_INOTIFY_INSTANCES: case SF_INOTIFY_WATCHES: case SF_INOTIFY_QUEUED: {
+         struct lkd_inotify_limits il;   /* the limits net enforces (request procfs-4 point 3) */
+diff --git a/lkd/tests/test_mm_misc.c b/lkd/tests/test_mm_misc.c
+index db5b11e..561aaf7 100644
+--- a/lkd/tests/test_mm_misc.c
++++ b/lkd/tests/test_mm_misc.c
+@@ -370,6 +370,38 @@ LT_TEST(vm_counters_follow_the_tree)
+     down();
+ }
+ 
++/* vm.max_map_count is LKD_MAX_MAP_COUNT (mm.h), not Linux's default of 65530: past 65540 VMAs, mmap, an munmap and an
++ * mprotect that split a VMA, and mremap(MREMAP_MAYMOVE | MREMAP_FIXED) still succeed (do_mmap and remap_to kept 65530
++ * when the limit was first raised). */
++LT_TEST(more_vmas_than_linux_default)
++{
++    up();
++    const uint64_t n = 65544;
++    int64_t a = MMAP(0, n * 0x1000, RW, PA);
++    LT_CHECK(a > 0);
++    H((uint64_t)a + 0x3000)[0] = 0x5a;                                         /* page 3, moved below */
++    int bad = 0;
++    for (uint64_t i = 1; i < n; i += 2)                                         /* RW, R, RW, R...: a VMA per page */
++        if (sc(LKD_NR_mprotect, (uint64_t)a + i * 0x1000, 0x1000, LX_PROT_READ, 0, 0, 0)) bad++;
++    LT_EQ(bad, 0);
++    LT_EQ(T->mm->vt.n, n);
++    int64_t b = MMAP(0, 0x4000, LX_PROT_READ | LX_PROT_EXEC, PA);
++    LT_CHECK(b > 0);
++    LT_EQ(sc(LKD_NR_munmap, (uint64_t)b + 0x1000, 0x1000, 0, 0, 0, 0), 0);        /* a hole in the middle */
++    LT_EQ(sc(LKD_NR_mprotect, (uint64_t)b + 0x2000, 0x1000, RW, 0, 0, 0), 0);
++    LT_EQ(T->mm->vt.n, n + 3);
++    LT_EQ(MREMAP(a + 0x3000, 0x1000, 0x1000, LX_MREMAP_MAYMOVE | LX_MREMAP_FIXED, b + 0x1000), b + 0x1000);
++    uint8_t c = 0;
++    LT_EQ(lkd_user_read((uint64_t)b + 0x1000, &c, 1), 0);
++    LT_EQ(c, 0x5a);
++    struct lkd_vma_info vi;
++    LT_EQ(lkd_mm_find(T->mm, (uint64_t)b + 0x1000, 0, &vi), 0);
++    LT_EQ(vi.prot, LX_PROT_READ);
++    LT_EQ(T->mm->vt.n, n + 3);
++    LT_EQ(vt_check(&T->mm->vt), 0);
++    down();
++}
++
+ LT_TEST(pkeys_and_shadow_stack)
+ {
+     up();
+@@ -459,6 +491,7 @@ int main(void)
+     LT_RUN(high_water_marks);
+     LT_RUN(rss_counting_and_cache);
+     LT_RUN(vm_counters_follow_the_tree);
++    LT_RUN(more_vmas_than_linux_default);
+     LT_RUN(pkeys_and_shadow_stack);
+     LT_RUN(maps_exact_format);
+     LT_RUN(futex_keys);
+diff --git a/lkd/tests/test_procfs_global.c b/lkd/tests/test_procfs_global.c
+index 7408611..72cf1d0 100644
+--- a/lkd/tests/test_procfs_global.c
++++ b/lkd/tests/test_procfs_global.c
+@@ -199,7 +199,7 @@ LT_TEST(proc_sys_values)
+     /* consistency with the guest window: mmap below mmap_min_addr is refused (security_mmap_addr) */
+     LT_ERRNO(SC(T, mmap, 0x8000, 0x1000, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, (uint64_t)-1, 0), LX_EPERM);
+     s = slurp("/proc/sys/vm/max_map_count", &len);
+-    LT_STREQ(s, "65530\n");
++    LT_EQ(atoll(s), LKD_MAX_MAP_COUNT);
+     free(s);
+     s = slurp("/proc/sys/vm/overcommit_memory", &len);
+     LT_STREQ(s, "1\n");
+-- 
+2.54.0 (Apple Git-157)
+

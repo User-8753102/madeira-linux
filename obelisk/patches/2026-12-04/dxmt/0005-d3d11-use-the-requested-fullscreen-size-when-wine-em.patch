@@ -1,0 +1,35 @@
+From 2936ae1c17f850f5475ead47bb5e805150edc27c Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:15:26 +0100
+Subject: [PATCH 5/5] d3d11: use the requested fullscreen size when wine
+ emulates modes (#4)
+
+With WINE_OBELISK_EMULATE_MODES set, Wine only reports the mode and scales the window. Keeping the desktop size therefore left the game in a desktop-sized window around a smaller back buffer. The requested size is now kept. Without the variable, nothing changes.
+
+(cherry picked from commit 93c5f1634a93d1a94b23e302cd156891e57db694)
+---
+ src/d3d11/d3d11_swapchain.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 5e1d5f1..099fda2 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -383,7 +383,13 @@ public:
+     DXGI_MODE_DESC1 preferred_mode = *pDisplayMode;
+     DXGI_MODE_DESC1 selected_mode = {};
+ 
+-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)) {
++    // When Wine emulates display modes, the requested size costs no real mode switch
++    // (WINE_OBELISK_EMULATE_MODES, read as win32u reads it)
++    static const bool emulated_modes = [] {
++      auto value = env::getEnvVar("WINE_OBELISK_EMULATE_MODES");
++      return !value.empty() && value[0] != '0';
++    }();
++    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) && !emulated_modes) {
+       preferred_mode.Width = 0;
+       preferred_mode.Height = 0;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

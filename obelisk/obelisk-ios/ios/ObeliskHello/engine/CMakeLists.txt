@@ -14,7 +14,8 @@ add_library(fexdarwin_ios STATIC
   ${D}/main.cpp ${D}/CodeValidation.cpp ${D}/CrashReport.cpp ${D}/GuestMemory.cpp ${D}/ElfLoader.cpp
   ${D}/LinuxAbi.cpp ${D}/DarwinHostFeatures.cpp ${D}/DarwinSignalDelegator.cpp ${D}/DarwinSyscallHandler.cpp
   ${D}/GuestSignals.cpp ${D}/GuestThread.cpp ${D}/GuardAlias.cpp ${D}/GuardedLoadPatch.cpp ${D}/HitchLog.cpp
-  ${D}/LkdGlue.cpp ${D}/LkdLoader.cpp ${D}/LkdShim.c)
+  ${D}/LkdGlue.cpp ${D}/LkdLoader.cpp ${D}/LkdShim.c
+  ${D}/DarwinCpuClock.c ${D}/Ia32Syscall.cpp)  # 2026-12-04 update (obelisk/patches/2026-12-04/voile-lkd)
 target_include_directories(fexdarwin_ios BEFORE PRIVATE ${COMPAT_DIR})
 target_include_directories(fexdarwin_ios PRIVATE
   ${VOILE_DIR}/fexdarwin/include

@@ -1,0 +1,74 @@
+From b42990e11ed8dde2d88778f6eec426170147cebb Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 17:13:42 +0100
+Subject: [PATCH 05/12] fexdarwin: Zero-load a compilation's read fault only on
+ a guest address. (#14)
+
+Step 7 of the fault handler turns a read fault of a compilation into a zero load when the page has no mapping or lost its execute permission, so a compilation on another thread survives a page being reprotected under it. It did not check that the address is a guest one: a host read fault during a compilation (a null or stale host pointer in a translator pass) became a silent zero load instead of a crash report. The fault address must now lie in LKD's guest window, whose size fexdarwin reads from LKD (lkd_mm_window_size, without a lock) through a new LkdShim wrapper. The file views a guarded page is decoded through are outside the window too, so a read through one that a concurrent munmap released now crashes instead of reading zeros, as the comment of step 7 says.
+
+(cherry picked from commit fe2c36568fafb652475983d2d1dd8bb1bcc340aa)
+---
+ fexdarwin/src/DarwinSignalDelegator.cpp | 16 ++++++++++++++--
+ fexdarwin/src/LkdShim.c                 |  5 +++++
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/fexdarwin/src/DarwinSignalDelegator.cpp b/fexdarwin/src/DarwinSignalDelegator.cpp
+index ed9fbed..b8b6639 100644
+--- a/fexdarwin/src/DarwinSignalDelegator.cpp
++++ b/fexdarwin/src/DarwinSignalDelegator.cpp
+@@ -33,6 +33,7 @@
+ 
+ thread_local GuestThread* CurrentGuestThread = nullptr;
+ 
++extern "C" uint64_t fexdarwin_lkd_window_size(void);
+ extern "C" int fexdarwin_lkd_vma_at(uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot);
+ extern "C" int fexdarwin_lkd_code_write_fault(uint64_t gva);
+ extern "C" int fexdarwin_lkd_code_watched(uint64_t gva);
+@@ -55,6 +56,13 @@ int GuestProtAt(uint64_t Addr) {
+   return G->Mem.ProtAt(Addr);
+ }
+ 
++// LKD mode only: whether Addr is a guest address at all, inside LKD's guest window. A host pointer outside it (a null
++// pointer, the host heap) has no VMA either, so a "no mapping" answer from GuestProtAt alone cannot tell it from a
++// guest page that lost its mapping.
++bool GuestAddrInWindow(uint64_t Addr) {
++  return Addr < fexdarwin_lkd_window_size();
++}
++
+ // The first byte of the instruction at Rip that x86 cannot fetch, which an instruction fetch fault reports: Rip, or
+ // the start of the 4 KiB page that an instruction begun in executable memory runs into. A packer that decrypts pages on
+ // the fault (THEIA in HELLDIVERS 2) decrypts that page, and loops forever when told Rip instead.
+@@ -920,8 +928,12 @@ bool DarwinSignalDelegator::HandleFault(GuestThread* T, int Sig, siginfo_t* Info
+     //    the protection first and drops the translations after, so a compilation on another thread can read the page
+     //    in between. THEIA does this to its code pages (THE FINALS' "Foreground Work" and "Background Work" threads,
+     //    once the main menu is up). The instruction becomes a fetch fault, which the guest handles; the read itself
+-    //    returns zeros, which the rollback discards.
+-    if (T->Compiling && !Write) {
++    //    returns zeros, which the rollback discards. Only for guest addresses: a bad host pointer in a translator pass
++    //    (a null pointer, the host heap) must stay a crash with a report, not become a silent zero load. The views the
++    //    decoder and the code hash read a guarded page through (DarwinSyscallHandler::GuardedCodeViews) are host memory
++    //    outside the window too: a read through the file view of a page that a concurrent munmap released (the alias
++    //    goes away with the last VMA of its mapping, mb_put) is a crash as well, not a zero load.
++    if (T->Compiling && !Write && GuestAddrInWindow(GuestAddr)) {
+       const int GProt = GuestProtAt(GuestAddr);
+       GuardedLoad D {};
+       if ((GProt < 0 || !(GProt & Linux::PROT_EXEC_)) && DecodeGuardedLoad(Uc, reinterpret_cast<uint64_t>(Info->si_addr), D)) {
+diff --git a/fexdarwin/src/LkdShim.c b/fexdarwin/src/LkdShim.c
+index 39bf7e3..4a39b62 100644
+--- a/fexdarwin/src/LkdShim.c
++++ b/fexdarwin/src/LkdShim.c
+@@ -7,6 +7,11 @@
+ #include "task.h"
+ #include "../mm/lkd_mm_watch.h"
+ 
++// Size of the guest window (guest addresses 0 to it), 0 before LKD reserves it. Takes no lock: the fault handler asks.
++uint64_t fexdarwin_lkd_window_size(void) {
++  return lkd_mm_window_size();
++}
++
+ // VMA of the current task containing gva: 0 with [start, end) and LX_PROT_* bits, or -LX_ENOENT if unmapped.
+ int fexdarwin_lkd_vma_at(uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot) {
+   lkd_task* t = lkd_current();
+-- 
+2.54.0 (Apple Git-157)
+
