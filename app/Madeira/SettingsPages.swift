@@ -155,6 +155,7 @@ struct SettingsPageView: View {
     @AppStorage(StockApple.artKey) private var artBehind = true
     @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
     @AppStorage(GameOrientation.key) private var landscapeOnStart = false
+    @AppStorage(FourFingerMenu.key) private var fourFingerMenu = false
     @State private var developerUI = !FrontendChoice.preferNew
     @State private var restartNotice = false
     /// Advanced › Logs and Test Run, opened by A on their rows (settings-pad-rows).
@@ -222,8 +223,9 @@ struct SettingsPageView: View {
             }
             .padPicker("dg-touch-style", $controlStyle, TouchControlStyle.styles.map { $0.id })
             if GameOrientation.enabled { Toggle("Landscape when a game starts", isOn: $landscapeOnStart).padToggle("dg-landscape", $landscapeOnStart) }
+            Toggle("Four-finger menu", isOn: $fourFingerMenu).padToggle("dg-four-finger", $fourFingerMenu)
         } header: { Text("In games") } footer: {
-            Text("Glass is the system's Liquid Glass. Solid draws each button as a plain opaque disc; a game's Opacity slider still fades them. Landscape turns the phone sideways when a game starts, even with the rotation lock on, and back to free rotation when it ends; a game's Display settings can override it.")
+            Text("Glass is the system's Liquid Glass. Solid draws each button as a plain opaque disc; a game's Opacity slider still fades them. Landscape turns the phone sideways when a game starts, even with the rotation lock on, and back to free rotation when it ends; a game's Display settings can override it. Four-finger menu hides the floating menu button: set four fingers down side by side to open the game menu.")
         }
         case .memory: RuntimeMemorySyncSettings(open: { sheet = $0 }, refresh: refresh)
         case .pointer: Section("Pointer") { LibraryPointerSettings() }

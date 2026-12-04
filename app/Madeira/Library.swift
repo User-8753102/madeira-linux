@@ -5014,6 +5014,91 @@ struct OverlayStyleSettings: View {
 
 // Keep drag state in this small view. Global translation remains stable while
 // the view moves; local coordinates feed its own movement back in.
+// MARK: - Four-finger menu (pure)
+
+/// Settings › Appearance and the in-game menu's touch buttons: "Four-finger menu".
+/// On, the floating menu button is hidden and four fingers set down together,
+/// roughly side by side, open the game menu. Off by default.
+enum FourFingerMenu {
+    static let key = "madeiraFourFingerMenu"
+    /// The four touches must all go down within this many seconds of each other...
+    static let window = 0.35
+    /// ...no two neighbours (left to right) further apart than this...
+    static let maxGap = 170.0
+    /// ...nor closer (two touches that close are one finger's double report)...
+    static let minGap = 12.0
+    /// ...and in a row: the highest and lowest no more than this apart.
+    static let maxRise = 150.0
+
+    /// Touch points (any one coordinate space, in points) and when each went down.
+    static func matches(_ touches: [(point: CGPoint, down: Double)]) -> Bool {
+        guard touches.count == 4,
+              touches.allSatisfy({ $0.point.x.isFinite && $0.point.y.isFinite && $0.down.isFinite }) else { return false }
+        let downs = touches.map(\.down)
+        guard downs.max()! - downs.min()! <= window else { return false }
+        let ys = touches.map { Double($0.point.y) }
+        guard ys.max()! - ys.min()! <= maxRise else { return false }
+        let xs = touches.map { Double($0.point.x) }.sorted()
+        for i in 1..<xs.count {
+            let gap = xs[i] - xs[i - 1]
+            if gap < minGap || gap > maxGap { return false }
+        }
+        return true
+    }
+}
+
+// MARK: - Four-finger menu (UIKit)
+
+/// Watches every touch on a window and recognises only the four-finger tap.
+/// Until then it takes nothing (no delay, nothing cancelled), so the game and
+/// the touch controls see their touches as usual; once it fires, the four
+/// touches are cancelled in the game and the menu opens.
+final class FourFingerMenuWatch: UIGestureRecognizer {
+    /// When each live touch was first seen, shared by every window's watch:
+    /// the fourth finger may land in another window (the touch controls').
+    @MainActor private static var firstSeen: [ObjectIdentifier: Double] = [:]
+    private let fire: @MainActor () -> Void
+
+    init(_ fire: @escaping @MainActor () -> Void) {
+        self.fire = fire
+        super.init(target: nil, action: nil)
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        cancelsTouchesInView = true
+    }
+
+    @MainActor static func install(_ fire: @escaping @MainActor () -> Void) {
+        for window in UIApplication.shared.phoneScenes.compactMap({ $0 as? UIWindowScene }).flatMap(\.windows)
+            where !(window.gestureRecognizers ?? []).contains(where: { $0 is FourFingerMenuWatch }) {
+            window.addGestureRecognizer(FourFingerMenuWatch(fire))
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        MainActor.assumeIsolated {
+            let live = (event.allTouches ?? touches).filter { $0.phase != .ended && $0.phase != .cancelled }
+            let ids = Set(live.map(ObjectIdentifier.init))
+            Self.firstSeen = Self.firstSeen.filter { ids.contains($0.key) }
+            for t in live where Self.firstSeen[ObjectIdentifier(t)] == nil {
+                Self.firstSeen[ObjectIdentifier(t)] = event.timestamp
+            }
+            guard UserDefaults.standard.bool(forKey: FourFingerMenu.key), live.count == 4 else { return }
+            let sample = live.map { (point: $0.location(in: nil), down: Self.firstSeen[ObjectIdentifier($0)] ?? event.timestamp) }
+            guard FourFingerMenu.matches(sample) else { return }
+            LogStore.shared.log("[four-finger] game menu opened")
+            fire()
+            state = .recognized
+        }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finishIfIdle(event) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finishIfIdle(event) }
+    /// Every touch this window's watch tracks has lifted: let UIKit reset it.
+    private func finishIfIdle(_ event: UIEvent) {
+        let mine = (event.touches(for: self) ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }
+        if mine.isEmpty && state == .possible { state = .failed }
+    }
+}
+
 struct LibraryFloatingItem: View {
     let isMenu: Bool
     let viewport: CGSize
@@ -5099,6 +5184,8 @@ struct LibraryHUD: View {
     /// The once-per-game "iPadOS refused the pointer lock" notice.
     @ObservedObject private var hw = HardwareInput.shared
     @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
+    /// Four fingers open the menu instead of the floating button (FourFingerMenu).
+    @AppStorage(FourFingerMenu.key) private var fourFingerMenu = false
     /// A Madeira Dock start: its status, failure and Show desktop (DockStartScreen).
     @ObservedObject private var dockStart = DockStartScreen.shared
     private let sessionTools = MadeiraConfig.flag("MADEIRA_SESSION_TOOLS")
@@ -5142,6 +5229,15 @@ struct LibraryHUD: View {
     @State private var steamStatus = SteamOnlineStatus.current
     @ObservedObject private var dockFriends = DockFriends.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// A session's HUD is on screen: the four-finger watch outlives it on the windows.
+    @MainActor static var hudShown = false
+    private func installFourFingerMenu() {
+        FourFingerMenuWatch.install {
+            let model = LibraryModel.shared
+            guard LibraryHUD.hudShown, !model.startingScreen, !model.menu else { return }
+            model.showMenu()
+        }
+    }
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
@@ -5183,7 +5279,7 @@ struct LibraryHUD: View {
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
-                if !model.startingScreen { LibraryFloatingItem(isMenu: true, viewport: geo.size, insets: geo.safeAreaInsets) }
+                if !model.startingScreen && !fourFingerMenu { LibraryFloatingItem(isMenu: true, viewport: geo.size, insets: geo.safeAreaInsets) }
                 if model.menu {
                     Color.black.opacity(SessionMenuBackground.blur ? 0.3 : 0.5).ignoresSafeArea().onTapGesture { model.menu = false }.transition(.opacity)
                     (bindsPage ? AnyView(bindsMenu) : assistPage ? AnyView(assistMenu) : friendsPage ? AnyView(friendsMenu) : AnyView(menu))
@@ -5222,16 +5318,20 @@ struct LibraryHUD: View {
         }.ignoresSafeArea()
         .onAppear {
             model.saveCurrentProfile()
+            Self.hudShown = true
+            installFourFingerMenu()
             if model.startingScreen, !model.menu {
                 LibraryController.shared.configure(enabled: model.enabled, ownsInput: true)
             }
         }
+        .onDisappear { Self.hudShown = false }
         // (get-help-auto) Get Help over the starting screen: by itself a second after "Madeira Dock
         // stopped", or from its Get Help button; closing it goes back to the library.
         .modifier(GetHelpStartScreen())
         // (new-look) The new look's starting screen takes the controller (Stop, Get Help, the live
         // log) until the game shows; then the pad is the game's again.
         .onChange(of: model.startingScreen) { _, starting in
+            if !starting { installFourFingerMenu() }   // the touch controls' window exists by now
             guard !model.menu else { return }
             LibraryController.shared.configure(enabled: model.enabled, ownsInput: starting)
             LogStore.shared.log("[pad-highlight] starting screen \(starting ? "takes" : "gives back") the controller")
@@ -5618,6 +5718,7 @@ struct LibraryHUD: View {
                     ForEach(TouchControlStyle.styles, id: \.id) { Text($0.name).tag($0.id) }
                 }.pickerStyle(.segmented).frame(maxWidth: 220)
             }
+            Toggle("Four-finger menu", isOn: $fourFingerMenu)
         }
     }
 
@@ -5732,6 +5833,7 @@ struct LibraryHUD: View {
                     ForEach(TouchControlStyle.styles, id: \.id) { Text($0.name).tag($0.id) }
                 }.pickerStyle(.segmented).frame(maxWidth: 220)
             }
+            Toggle("Four-finger menu", isOn: $fourFingerMenu)
             Button("Edit Layout…", systemImage: "slider.horizontal.3") { controls.visible = true; controls.editing = true; model.menu = false }
         }
         if GamepadInput.keyboardMouseAvailable || GamepadInput.enabled {
