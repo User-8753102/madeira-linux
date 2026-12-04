@@ -129,6 +129,11 @@ enum ControlPresetLayout {
     /// touch XInput (no pad buttons).
     static let wasdID = "builtin.wasd"
     static let wasdName = "WASD keyboard"
+    /// The driving built-in: an on-screen steering wheel on the left (the left
+    /// stick's X axis, TouchGamepad.swift SteeringWheel), the triggers as pedals
+    /// and the face buttons on the right. Touch XInput, like the controller one.
+    static let wheelID = "builtin.wheel"
+    static let wheelName = "Steering wheel"
     /// Mirrors `TouchControlsModel.baseDiameter`.
     static let baseDiameter = 64.0
 
@@ -305,6 +310,85 @@ enum ControlPresetLayout {
     }
 }
 
+extension ControlPresetLayout {
+    /// The steering wheel built-in, placed like `xbox(for:)`:
+    ///
+    ///   LB (top left)                                          (top right) RB
+    ///   D-pad cross under LB                       A/B/X/Y diamond under RB
+    ///   Wheel (bottom left)      View  Menu      LT  RT (bottom right)
+    static func wheel(for screen: ControlPresetScreen) -> [TouchControl] {
+        let s = screen.landscape
+        let W = s.width, H = s.height
+        guard W > 0, H > 0 else { return [] }
+        let k = min(max(H / 400, 1.0), 1.3)
+        let (L, R, T, B) = margins(s)
+        var out: [TouchControl] = []
+        func add(_ name: String, _ scale: Double, _ x: Double, _ y: Double) {
+            var c = TouchControl()
+            c.action = .pad(name)
+            c.scale = scale
+            c.nx = x / W
+            c.ny = y / H
+            out.append(c)
+        }
+        func d(_ scale: Double) -> Double { baseDiameter * scale }
+        let wheelScale = 2.1 * k, pedalScale = 1.1 * k, faceScale = 0.78 * k
+        let dpadScale = 0.7 * k, shoulderScale = 0.88 * k, systemScale = 0.75 * k
+
+        // Wheel: the bottom left corner, clear of the home indicator.
+        let wheel = d(wheelScale)
+        let wheelX = L + 8 * k + wheel / 2, wheelY = H - B - 8 * k - wheel / 2
+        add(SteeringWheel.action, wheelScale, wheelX, wheelY)
+
+        // Pedals: RT (accelerate) in the bottom right corner, LT (brake) beside it.
+        let pedal = d(pedalScale), pedalW = pedal * 1.6, pedalH = pedal * 0.74
+        let pedalY = H - B - 8 * k - pedalH / 2
+        let rtX = W - R - 6 * k - pedalW / 2
+        add("RT", pedalScale, rtX, pedalY)
+        add("LT", pedalScale, rtX - pedalW - 12 * k, pedalY)
+
+        // Bumpers: one in each top corner.
+        let sh = d(shoulderScale), shW = sh * 1.6, shH = sh * 0.74
+        let bumperY = T + 6 * k + shH / 2
+        add("LB", shoulderScale, L + shW / 2 + 6 * k, bumperY)
+        add("RB", shoulderScale, W - R - shW / 2 - 6 * k, bumperY)
+        let rowBottom = bumperY + shH / 2
+
+        // D-pad: a cross under LB, or beside the wheel when the screen is too short.
+        let dp = d(dpadScale), arm = dp + 6 * k
+        let wheelTop = wheelY - wheel / 2
+        let stacked = rowBottom + 8 * k + 2 * arm + dp <= wheelTop - 8 * k
+        let dpadX = stacked ? L + 6 * k + arm + dp / 2 : wheelX + wheel / 2 + 14 * k + arm + dp / 2
+        let dpadY = stacked ? rowBottom + 8 * k + arm + dp / 2 : H - B - 8 * k - arm - dp / 2
+        add("D↑", dpadScale, dpadX, dpadY - arm)
+        add("D←", dpadScale, dpadX - arm, dpadY)
+        add("D→", dpadScale, dpadX + arm, dpadY)
+        add("D↓", dpadScale, dpadX, dpadY + arm)
+
+        // A/B/X/Y: a diamond at the right edge, between RB and the pedals.
+        let face = d(faceScale)
+        let o = face / 2 + 22 * k
+        let cx = W - R - 6 * k - o - face / 2
+        let low = pedalY - pedalH / 2 - 12 * k - o - face / 2
+        let high = rowBottom + 10 * k + o + face / 2
+        let cy = max(high, low)    // as low as the pedals allow, under the thumb
+        add("Y", faceScale, cx, cy - o)
+        add("X", faceScale, cx - o, cy)
+        add("B", faceScale, cx + o, cy)
+        add("A", faceScale, cx, cy + o)
+
+        // View / Menu: bottom, centred between the wheel and the pedals (the
+        // screen's centre would run into LT on a narrow phone).
+        let sys = d(systemScale)
+        let sysY = H - B - 20 * k - sys / 2
+        let ltLeft = rtX - pedalW - 12 * k - pedalW / 2
+        let sysX = (wheelX + wheel / 2 + ltLeft) / 2
+        add("View", systemScale, sysX - 46 * k, sysY)
+        add("Menu", systemScale, sysX + 46 * k, sysY)
+        return out
+    }
+}
+
 /// The layout list: built-ins (read-only, in code), then the user's own
 /// (persisted). Pure value type; `ControlPresetsModel` owns the file.
 struct ControlPresetStore: Equatable {
@@ -313,6 +397,8 @@ struct ControlPresetStore: Equatable {
                       controls: ControlPresetLayout.xbox(for: .referencePhone)),
         ControlPreset(id: ControlPresetLayout.wasdID, name: ControlPresetLayout.wasdName,
                       controls: ControlPresetLayout.wasd(for: .referencePhone), zones: ControlPresetLayout.wasdZones()),
+        ControlPreset(id: ControlPresetLayout.wheelID, name: ControlPresetLayout.wheelName,
+                      controls: ControlPresetLayout.wheel(for: .referencePhone)),
     ]
     static let maxNameLength = 40
 
@@ -444,7 +530,8 @@ struct ControlPresetStore: Equatable {
         var controls = p.controls
         if let screen {
             let fitted = p.id == ControlPresetLayout.xboxID ? ControlPresetLayout.xbox(for: screen)
-                : p.id == ControlPresetLayout.wasdID ? ControlPresetLayout.wasd(for: screen) : []
+                : p.id == ControlPresetLayout.wasdID ? ControlPresetLayout.wasd(for: screen)
+                : p.id == ControlPresetLayout.wheelID ? ControlPresetLayout.wheel(for: screen) : []
             if !fitted.isEmpty { controls = fitted }
         }
         return controls.map { c in
@@ -507,12 +594,14 @@ final class ControlPresetsModel: ObservableObject {
         }
     }
 
-    /// The controller built-in needs touch XInput; without it its buttons are inert.
+    /// The controller and steering wheel built-ins need touch XInput; without it their buttons are inert.
     private static var touchPad: Bool { MainActor.assumeIsolated { GamepadInput.touchEnabled } }
 
     /// What the layout menu lists.
     var available: [ControlPreset] {
-        ControlPresetStore.builtIns.filter { $0.id != ControlPresetLayout.xboxID || Self.touchPad } + store.user
+        ControlPresetStore.builtIns.filter {
+            ($0.id != ControlPresetLayout.xboxID && $0.id != ControlPresetLayout.wheelID) || Self.touchPad
+        } + store.user
     }
 
     var active: ControlPreset? { TouchControlsModel.shared.layoutID.flatMap { store.preset($0) } }

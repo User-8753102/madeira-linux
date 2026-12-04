@@ -105,6 +105,35 @@ keyboardMenu.configure([], acceptingInput: false) // user actually hides/removes
 assert(!keyboardMenu.connected && keyboardMenu.sample == GamepadSample())
 keyboardMenu.configure([a], acceptingInput: false)
 assert(!keyboardMenu.connected) // hidden source cannot resurrect during a menu
+// Steering wheel: the finger's turn around the centre steers the left stick's X axis.
+assert(TouchPadAction.supported("Wheel"))
+let wheelRight = TouchPadAction.sample("Wheel", x: 1)
+assert(wheelRight.lx == 32767 && wheelRight.ly == 0 && wheelRight.rx == 0 && wheelRight.buttons == 0)
+assert(TouchPadAction.sample("Wheel", x: -0.5).lx == -16384)
+func polar(_ degrees: Double, _ r: Double = 100) -> (Double, Double) {
+    (r * cos(degrees * .pi / 180), r * sin(degrees * .pi / 180))   // screen coords: +angle is clockwise
+}
+var wheel = SteeringWheel()
+var (px, py) = polar(-90)        // grab the top of the rim
+assert(wheel.track(dx: px, dy: py, radius: 100) == 0)   // grabbing does not steer
+(px, py) = polar(-45)            // turn 45 degrees clockwise
+assert(abs(wheel.track(dx: px, dy: py, radius: 100) - 0.5) < 1e-9)
+(px, py) = polar(30)             // past full lock: clamped
+assert(wheel.track(dx: px, dy: py, radius: 100) == 1)
+(px, py) = polar(-90)            // back to the top: 120 degrees anticlockwise from the clamp
+assert(abs(wheel.track(dx: px, dy: py, radius: 100) - (-30.0 / 90.0)) < 1e-9)
+// Crossing the +-180 degree seam does not jump.
+var seam = SteeringWheel()
+(px, py) = polar(170); seam.track(dx: px, dy: py, radius: 100)
+(px, py) = polar(-170)
+assert(abs(seam.track(dx: px, dy: py, radius: 100) - (20.0 / 90.0)) < 1e-9)
+// Through the hub: not tracked, and leaving it re-anchors without a jump.
+var hub = SteeringWheel()
+(px, py) = polar(0); hub.track(dx: px, dy: py, radius: 100)
+assert(hub.track(dx: 1, dy: 1, radius: 100) == 0)
+(px, py) = polar(180)
+assert(hub.track(dx: px, dy: py, radius: 100) == 0)
+assert(hub.track(dx: .nan, dy: 0, radius: 100) == 0)
 print("PASS: touch mappings, independent holds, lifecycle clearing, analogue ranges, physical merge and session slot")
 '''
 with tempfile.TemporaryDirectory(prefix='madeira-touch-pad-') as tmp:

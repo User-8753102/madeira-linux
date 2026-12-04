@@ -103,14 +103,53 @@ for (label, screen) in screens {
             "\(label): shoulder columns in the top corners, triggers above bumpers")
     require(view.nx < 0.5 && menu.nx > 0.5 && abs(view.ny - menu.ny) < 1e-9, "\(label): View left of Menu, centre")
 }
+// --- Built-in steering wheel layout: same placement rules as the controller one.
+let wheelExpected = ["Wheel", "D↑", "D↓", "D←", "D→", "A", "B", "X", "Y",
+                     "LB", "RB", "LT", "RT", "View", "Menu"]
+for (label, screen) in screens {
+    let s = screen.landscape
+    let cs = ControlPresetLayout.wheel(for: screen)
+    let names = cs.compactMap { $0.action.padName }
+    require(cs.count == wheelExpected.count && wheelExpected.allSatisfy { n in names.filter { $0 == n }.count == 1 },
+            "\(label) wheel: wheel, D-pad, ABXY, bumpers, pedals, View/Menu once each")
+    require(names.allSatisfy(TouchPadAction.supported), "\(label) wheel: every control is a supported XInput mapping")
+    require(cs.allSatisfy { $0.scale >= 0.5 && $0.scale <= 3.0 }, "\(label) wheel: scales inside the pinch clamp")
+    require(cs.allSatisfy { $0.nx >= 0.03 && $0.nx <= 0.97 && $0.ny >= 0.03 && $0.ny <= 0.97 },
+            "\(label) wheel: positions inside the editor's drag clamp")
+    let m = ControlPresetLayout.margins(s)
+    let safe = CGRect(x: m.left, y: m.top, width: s.width - m.left - m.right, height: s.height - m.top - m.bottom)
+    let boxes = cs.map { ControlPresetLayout.box($0, screen: s) }
+    require(boxes.allSatisfy { safe.contains($0) }, "\(label) wheel: every control inside the safe area")
+    var overlaps: [String] = []
+    for i in cs.indices { for j in cs.indices where j > i {
+        let a = boxes[i], b = boxes[j]
+        let dx = a.midX - b.midX, dy = a.midY - b.midY
+        let round = abs(a.width - a.height) < 1e-9 && abs(b.width - b.height) < 1e-9
+        if round ? (dx * dx + dy * dy).squareRoot() < a.width / 2 + b.width / 2 + 2
+                 : a.insetBy(dx: -1, dy: -1).intersects(b) {
+            overlaps.append("\(cs[i].action.label)/\(cs[j].action.label)")
+        }
+    } }
+    require(overlaps.isEmpty, "\(label) wheel: no two controls overlap \(overlaps)")
+    require(!boxes.contains { $0.intersects(ControlPresetLayout.topBarRect(s)) }, "\(label) wheel: the top buttons stay free")
+    let w = find(cs, "Wheel"), lt = find(cs, "LT"), rt = find(cs, "RT")
+    require(w.nx < 0.3 && w.ny > 0.6 && lt.nx > 0.5 && rt.nx > lt.nx && abs(lt.ny - rt.ny) < 1e-9 && rt.ny > 0.7,
+            "\(label) wheel: wheel bottom left, LT then RT bottom right")
+}
+require(ControlPresetStore.builtIns[2].controls.allSatisfy { c in
+            guard let n = c.action.padName else { return false }
+            return TouchPadAction.sample(n, x: 1, y: 1) != GamepadSample()
+        }, "every wheel built-in binding produces a non-neutral XInput sample")
+
 let ids = Set(ControlPresetLayout.xbox(for: .referencePhone).map { $0.id })
 require(ids.count == expected.count, "built-in controls have distinct ids")
 
 // --- The Xbox controller preset as data: what a user is offered and what each button does.
 let builtIn = ControlPresetStore.builtIns
-require(builtIn.count == 2 && builtIn[0].id == ControlPresetLayout.xboxID && builtIn[0].name == "Xbox controller"
-        && builtIn[1].id == ControlPresetLayout.wasdID,
-        "two built-ins: \"Xbox controller\" first, then the WASD keyboard (touch-layout-copy-rename)")
+require(builtIn.count == 3 && builtIn[0].id == ControlPresetLayout.xboxID && builtIn[0].name == "Xbox controller"
+        && builtIn[1].id == ControlPresetLayout.wasdID
+        && builtIn[2].id == ControlPresetLayout.wheelID && builtIn[2].name == "Steering wheel",
+        "three built-ins: \"Xbox controller\" first, then the WASD keyboard (touch-layout-copy-rename), then the steering wheel")
 require(builtIn[0].controls.count == 18 && Set(builtIn[0].controls.compactMap { $0.action.padName }) == Set(expected),
         "the built-in binds the 18 controller inputs, none twice")
 require(builtIn[0].controls.allSatisfy { c in

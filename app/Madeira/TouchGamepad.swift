@@ -39,7 +39,7 @@ enum TouchPadAction {
         "Menu": 0x0010, "View": 0x0020, "Guide": 0x0400
     ]
     static func supported(_ name: String) -> Bool {
-        buttons[name] != nil || ["LT", "RT", "LS", "RS"].contains(name)
+        buttons[name] != nil || ["LT", "RT", "LS", "RS", SteeringWheel.action].contains(name)
     }
     static func vector(x: Double, y: Double) -> (Double, Double) {
         guard x.isFinite && y.isFinite else { return (0, 0) }
@@ -54,7 +54,47 @@ enum TouchPadAction {
         let (x, y) = vector(x: x, y: y)
         if name == "LS" { result.lx = GamepadSample.axis(x); result.ly = GamepadSample.axis(y) }
         if name == "RS" { result.rx = GamepadSample.axis(x); result.ry = GamepadSample.axis(y) }
+        // The wheel steers the left stick's X axis only; `x` is its turn, -1...1.
+        if name == SteeringWheel.action { result.lx = GamepadSample.axis(x) }
         return result
+    }
+}
+
+/// On-screen steering wheel (pad action "Wheel"). Turning the finger around the
+/// wheel's centre, not dragging it, steers: the left stick's X axis follows the
+/// wheel's angle in proportion, full deflection at `lockDegrees` either way.
+/// The wheel starts straight under every new touch and the overlay drops the
+/// hold on release, so the stick returns to centre when the finger lifts.
+struct SteeringWheel: Equatable {
+    static let action = "Wheel"
+    /// Turn, in degrees, that gives full lock (stick X at ±1).
+    static let lockDegrees = 90.0
+    /// Inside this fraction of the radius the finger's angle swings wildly for a
+    /// tiny move, so it is not tracked there; leaving the hub re-anchors without a jump.
+    static let hubFraction = 0.2
+
+    /// Current wheel angle in degrees, clockwise positive, within ±lockDegrees.
+    private(set) var degrees = 0.0
+    private var lastAngle: Double?
+
+    /// -1 (full left) ... 1 (full right).
+    var turn: Double { degrees / Self.lockDegrees }
+
+    /// Feed the finger's offset from the wheel's centre in SCREEN coordinates
+    /// (y grows downward, so a growing atan2 angle is a clockwise turn).
+    /// Returns the new turn.
+    @discardableResult
+    mutating func track(dx: Double, dy: Double, radius: Double) -> Double {
+        guard dx.isFinite, dy.isFinite, radius > 0,
+              hypot(dx, dy) >= radius * Self.hubFraction else { lastAngle = nil; return turn }
+        let angle = atan2(dy, dx) * 180 / .pi
+        if let last = lastAngle {
+            var delta = angle - last
+            if delta > 180 { delta -= 360 } else if delta < -180 { delta += 360 }
+            degrees = min(max(degrees + delta, -Self.lockDegrees), Self.lockDegrees)
+        }
+        lastAngle = angle
+        return turn
     }
 }
 
@@ -121,7 +161,7 @@ struct TouchPadSurface: UIViewRepresentable {
 }
 
 final class TouchPadView: UIView {
-    private struct Finger { var owner: UUID; var start: CGPoint }
+    private struct Finger { var owner: UUID; var start: CGPoint; var wheel = SteeringWheel() }
     private var fingers: [ObjectIdentifier: Finger] = [:]
     private var control = UUID()
     private var action = ""
@@ -155,7 +195,15 @@ final class TouchPadView: UIView {
     }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            fingers[ObjectIdentifier(touch)] = Finger(owner: UUID(), start: touch.location(in: self))
+            // One hand on the wheel: a second finger would fight the first one's angle.
+            if action == SteeringWheel.action && !fingers.isEmpty { continue }
+            var finger = Finger(owner: UUID(), start: touch.location(in: self))
+            if action == SteeringWheel.action {
+                let c = CGPoint(x: bounds.midX, y: bounds.midY)
+                finger.wheel.track(dx: Double(finger.start.x - c.x), dy: Double(finger.start.y - c.y),
+                                   radius: Double(bounds.width / 2))
+            }
+            fingers[ObjectIdentifier(touch)] = finger
         }
         update(touches)
     }
@@ -163,7 +211,22 @@ final class TouchPadView: UIView {
     private func update(_ touches: Set<UITouch>) {
         guard UIApplication.shared.applicationState == .active else { interrupted(); return }
         for touch in touches {
-            guard let finger = fingers[ObjectIdentifier(touch)] else { continue }
+            guard var finger = fingers[ObjectIdentifier(touch)] else { continue }
+            if action == SteeringWheel.action {
+                let point = touch.location(in: self), c = CGPoint(x: bounds.midX, y: bounds.midY)
+                let before = finger.wheel.turn
+                let turn = finger.wheel.track(dx: Double(point.x - c.x), dy: Double(point.y - c.y),
+                                              radius: Double(max(1, bounds.width / 2)))
+                fingers[ObjectIdentifier(touch)] = finger
+                // A light tick when the wheel reaches full lock, so the stop can be felt.
+                if abs(turn) >= 1, abs(before) < 1, TouchControlsModel.shared.hapticsEnabled {
+                    UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                }
+                GamepadInput.shared.touch(owner: finger.owner, control: control,
+                    value: TouchPadAction.sample(action, x: turn))
+                changed?(CGSize(width: turn, height: 0), true)
+                continue
+            }
             let point = touch.location(in: self), radius = max(1, bounds.width * 0.35)
             let (x, y) = TouchPadAction.vector(x: Double((point.x - finger.start.x) / radius),
                                               y: Double((finger.start.y - point.y) / radius))
