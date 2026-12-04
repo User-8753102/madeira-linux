@@ -31,6 +31,25 @@ for name in names:
         shutil.copytree(path, stage / name, symlinks=True)
     else:
         shutil.copy2(path, stage / name, follow_symlinks=True)
+# An IPA must hold no symlinks (runtime-components.py refuses them): re-signers that unzip without
+# link support write each one as a text file holding its target, so the guest shell ran
+# wine/bin/wine as a script and stopped with "../lib/wine/x86_64-unix/wine: not found" (127).
+WINE_LAUNCHER = '#!/bin/sh\nexec "${0%/*}/../lib/wine/x86_64-unix/wine" "$@"\n'
+for path in sorted(stage.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+    if not path.is_symlink():
+        continue
+    target = path.resolve()
+    if not target.is_relative_to(stage.resolve()) or not target.exists():
+        raise SystemExit(f"Guest symlink leaves the runtime or is broken: {path.relative_to(stage)}")
+    path.unlink()
+    if path.relative_to(stage) == Path("wine/bin/wine"):
+        # Run the loader from its own folder, as the link did, so Wine finds its libraries.
+        path.write_text(WINE_LAUNCHER)
+        path.chmod(0o755)
+    elif target.is_dir():
+        shutil.copytree(target, path, symlinks=False)
+    else:
+        shutil.copy2(target, path)
 digest = hashlib.sha256()
 for path in sorted(stage.rglob("*")):
     digest.update(str(path.relative_to(stage)).encode() + b"\0")
