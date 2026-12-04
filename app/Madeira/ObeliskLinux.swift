@@ -632,9 +632,27 @@ extension ObeliskLinuxSession {
     exit "${status:-0}"
     """
 
-    /// Wine from the bundle (the same build as the diagnostic), copied once to Application Support.
+    /// The installed runtime's own Linux Wine (Voile v26.3.0-26 on: linux/wine, with the 32-bit DLLs
+    /// WoW64 needs and the nptunix that matches linux/windows), else the Wine bundled in the app.
+    static var runtimeWine: URL? {
+        let wine = linuxSupport.appendingPathComponent("runtime/wine", isDirectory: true)
+        return FileManager.default.isExecutableFile(atPath: wine.appendingPathComponent("bin/wineserver").path) ? wine : nil
+    }
+
+    /// /opt/obelisk of the runtime (linux/guest), which the rootfs's /etc/ld.so.preload names.
+    static var runtimeGuest: URL? {
+        let guest = linuxSupport.appendingPathComponent("runtime/guest", isDirectory: true)
+        return FileManager.default.fileExists(atPath: guest.path) ? guest : nil
+    }
+
+    /// Wine from the runtime when it has one, else from the bundle (the same build as the
+    /// diagnostic), copied once to Application Support.
     private static func prepareWine() throws -> URL {
         let fm = FileManager.default
+        if let wine = runtimeWine {
+            LogStore.shared.log("[obelisk-linux] Wine from the runtime: \(wine.path)")
+            return wine
+        }
         guard let source = Bundle.main.url(forResource: "obelisk-guestfiles", withExtension: nil),
               let version = try? String(contentsOf: source.appendingPathComponent("runtime-id.txt"), encoding: .utf8) else {
             throw Failure.message("The Linux guest runtime is missing from this build.")
@@ -868,7 +886,11 @@ extension ObeliskLinuxSession {
                 for path in [wine.path, home.path, game.folder.path, socketDirectory] where path.contains(";") || path.contains("=") {
                     throw Failure.message("A Linux mount path contains a separator: \(path)")
                 }
-                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path)\(game.writable ? "" : ":ro");/run/obelisk=\(socketDirectory)", 1)
+                let guestBind = Self.runtimeGuest.map { ";/opt/obelisk=\($0.path):ro" } ?? ""
+                if let g = Self.runtimeGuest, g.path.contains(";") || g.path.contains("=") {
+                    throw Failure.message("A Linux mount path contains a separator: \(g.path)")
+                }
+                setenv("FEXDARWIN_BIND", "/opt/wine=\(wine.path):ro;/home/user=\(home.path);/opt/game=\(game.folder.path)\(game.writable ? "" : ":ro");/run/obelisk=\(socketDirectory)\(guestBind)", 1)
                 Self.applyGameEnvironment()
                 setenv("FEXDARWIN_TRACE", "0", 1)
 

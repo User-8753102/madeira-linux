@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unpacks a Voile archive with app/Madeira/LinuxRuntimeInstaller.swift on the Mac and compares
-the result with tar's: same files, modes and link targets under linux/root, linux/windows.
+the result with tar's: same files, modes and link targets under linux/root, linux/windows, linux/wine, linux/guest.
 
-    tests/host/check-linux-runtime.py voile-v26.3.0-25.tar.xz
+    tests/host/check-linux-runtime.py voile-v26.3.0-26.tar.xz
 """
 import os, subprocess, sys, tempfile
 from pathlib import Path
@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 rel = str(p.relative_to(base))
                 out[rel] = ("l", os.readlink(p)) if p.is_symlink() else ("f", p.stat().st_size, p.stat().st_mode & 0o777)
         return out
-    for part, ref in (("root", src / "linux/root"), ("windows", src / "linux/windows")):
+    for part, ref in (("root", src / "linux/root"), ("windows", src / "linux/windows"), ("wine", src / "linux/wine"), ("guest", src / "linux/guest")):
         a, b = listing(ref), listing(tmp / "out" / part)
         if a != b:
             print(f"FAIL {part}: {len(set(a) ^ set(b))} entries differ, {sum(a[k] != b[k] for k in set(a) & set(b))} changed")
