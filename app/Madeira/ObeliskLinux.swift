@@ -636,7 +636,9 @@ extension ObeliskLinuxSession {
     /// WoW64 needs and the nptunix that matches linux/windows), else the Wine bundled in the app.
     static var runtimeWine: URL? {
         let wine = linuxSupport.appendingPathComponent("runtime/wine", isDirectory: true)
-        return FileManager.default.isExecutableFile(atPath: wine.appendingPathComponent("bin/wineserver").path) ? wine : nil
+        // fileExists, not isExecutableFile: access(X_OK) fails on the app's data container, where the bundled Wine copy
+        // runs too (seen on iPhone, 5 Dec 2026: every K3 test ran the bundled Wine -24 with the -26 runtime).
+        return FileManager.default.fileExists(atPath: wine.appendingPathComponent("bin/wineserver").path) ? wine : nil
     }
 
     /// /opt/obelisk of the runtime (linux/guest), which the rootfs's /etc/ld.so.preload names.
