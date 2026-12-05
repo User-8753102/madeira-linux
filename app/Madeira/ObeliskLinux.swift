@@ -1193,14 +1193,24 @@ struct ObeliskLinuxSettingsSection: View {
     @AppStorage(LinuxMemoryGuardSettings.key) private var guardMiB = LinuxMemoryGuardSettings.defaultMiB
     @State private var freeStorage: Int64?
 
-    /// The runtime's version (runtime.json copied with the rootfs) and copy date (state file).
-    private var statusText: String {
-        guard installed else { return "Not installed" }
+    /// The installed runtime's version (runtime.json copied with the rootfs).
+    private var installedVersion: String? {
+        guard installed else { return nil }
         let base = ObeliskLinuxSession.linuxSupport.appendingPathComponent("runtime")
-        let version = (try? Data(contentsOf: base.appendingPathComponent("runtime.json")))
+        return (try? Data(contentsOf: base.appendingPathComponent("runtime.json")))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             .flatMap { $0["version"] as? String }
-        return "Installed" + (version.map { " (\($0))" } ?? "")
+    }
+
+    /// An installed runtime that is not the release this build's engine works with.
+    private var updateAvailable: Bool {
+        guard installed, let version = installedVersion else { return false }
+        return version != runtime.release.version
+    }
+
+    private var statusText: String {
+        guard installed else { return "Not installed" }
+        return "Installed" + (installedVersion.map { " (\($0))" } ?? "")
     }
 
     var body: some View {
@@ -1234,8 +1244,18 @@ struct ObeliskLinuxSettingsSection: View {
             if case .installing(let f) = runtime.phase { ProgressView(value: f) }
             if let error = runtime.error { Text(error).font(.caption).foregroundStyle(.red) }
             if !session.running && !session.requiresRestart && !runtime.busy {
-                Button { runtime.download() } label: {
-                    Label(installed ? "Download again" : "Download and install", systemImage: "arrow.down.circle")
+                if updateAvailable {
+                    /* Update: the new release is downloaded and unpacked next to the old one, which is removed only
+                     * once the new one is complete (LinuxRuntimeModel.install). Game prefixes are kept. */
+                    Button { runtime.download() } label: {
+                        Label("Update to Voile \(runtime.release.version)", systemImage: "arrow.triangle.2.circlepath.circle")
+                    }
+                    Text("This build of Madeira works with Voile \(runtime.release.version); \(installedVersion ?? "another version") is installed. The update replaces it once the new runtime is unpacked: no need to remove it first. Each game's Linux prefix is kept; reset a game's prefix in Game details if it does not start.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button { runtime.download() } label: {
+                        Label(installed ? "Download again" : "Download and install", systemImage: "arrow.down.circle")
+                    }
                 }
                 Button { importing = true } label: { Label("Install from a file…", systemImage: "folder") }
                 Link(destination: runtime.release.page) {
