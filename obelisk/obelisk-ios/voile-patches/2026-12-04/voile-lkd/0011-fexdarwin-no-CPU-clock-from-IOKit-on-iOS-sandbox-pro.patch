@@ -1,0 +1,39 @@
+From e1e02b697165eb224bd58d9efadf3f45eb07e852 Mon Sep 17 00:00:00 2001
+From: Twenty <a436389272636@gmail.com>
+Date: Fri, 4 Dec 2026 12:12:58 +0100
+Subject: [PATCH 11/12] fexdarwin: no CPU clock from IOKit on iOS (sandbox),
+ procfs unchanged there
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fexdarwin/src/DarwinCpuClock.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/fexdarwin/src/DarwinCpuClock.c b/fexdarwin/src/DarwinCpuClock.c
+index 2f58d7b..01c76b3 100644
+--- a/fexdarwin/src/DarwinCpuClock.c
++++ b/fexdarwin/src/DarwinCpuClock.c
+@@ -5,8 +5,14 @@
+ // depending on the chip (5 for the P cores up to M4), in Hz up to M3 and in kHz from M4 on; the GPU's -sram tables are
+ // in Hz and slower than the CPU. So the top state of every -sram table is taken in kHz by its size, and the fastest wins.
+ // IORegistryEntryGetProperty needs no CoreFoundation, which a forked guest process, the first to ask, may not use.
+-#include <IOKit/IOKitLib.h>
+ #include <stdint.h>
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++// iOS (Obelisk in Madeira): the app sandbox has no access to the power manager's registry entries, and the engine
++// links no IOKit. 0 keeps procfs as before: "cpu MHz" from the TSC, no cpufreq directory.
++uint32_t fexdarwin_cpu_max_khz(void) { return 0; }
++#else
++#include <IOKit/IOKitLib.h>
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -28,3 +34,4 @@ uint32_t fexdarwin_cpu_max_khz(void) {
+   IOObjectRelease(pmgr);
+   return best;
+ }
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

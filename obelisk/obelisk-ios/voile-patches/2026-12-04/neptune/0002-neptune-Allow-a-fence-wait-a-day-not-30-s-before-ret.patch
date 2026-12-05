@@ -1,0 +1,49 @@
+From 182a73db87eef6270a2811704add4587191c3913 Mon Sep 17 00:00:00 2001
+From: George Karangioules <203960550+gkaragioul@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 13:23:58 +0200
+Subject: [PATCH 2/2] neptune: Allow a fence wait a day, not 30 s, before
+ retiring it as device-lost. (#18)
+
+Direct3D 12 lets an app arm SetEventOnCompletion or a queue Wait for a
+value it signals much later. A wait retired as device-lost at 30 s wakes
+the app with the fence short of its value, which CryEngine reads as a
+removed device: Hunt: Showdown 1896 quit with "D3D12 Device Removed" 30 s
+after start. NPT_QUEUE_DEVICE_LOST_SEC is now a day, which still frees a
+guest from a wedged host.
+
+Goes with #17: without it, waits held this long queue the arms behind
+them on their event ring.
+
+Part of Zagrios/Obelisk#75.
+
+(cherry picked from commit 1d6e4d5c909b0d184970266f555606276d6209ff)
+---
+ virglrenderer/src/neptune/npt_queue.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/virglrenderer/src/neptune/npt_queue.c b/virglrenderer/src/neptune/npt_queue.c
+index 11f74e2..a6ea135 100644
+--- a/virglrenderer/src/neptune/npt_queue.c
++++ b/virglrenderer/src/neptune/npt_queue.c
+@@ -32,8 +32,16 @@
+  * It has to be wall clock rather than a count of poll returns: the
+  * ring's gate event is shared by all of that ring's gates, so another
+  * gate's fire wakes this poll arbitrarily often without any time
+- * passing.  Healthy work finishes orders of magnitude inside it. */
+-#define NPT_QUEUE_DEVICE_LOST_SEC 30u
++ * passing.
++ *
++ * It has to be long, though.  Direct3D 12 lets an app arm
++ * SetEventOnCompletion (or a queue Wait) for a value it signals much
++ * later, and a wait retired early wakes the app with the fence short of
++ * the value it asked for, which an engine reads as a lost device: Hunt:
++ * Showdown 1896 keeps such waits for its whole session and quit with
++ * "D3D12 Device Removed" 30 s after start.  A day still frees a guest from
++ * a wedged host without cutting short any wait a game can plausibly hold. */
++#define NPT_QUEUE_DEVICE_LOST_SEC 86400u
+ 
+ /* ----------------------------------------------------------------- */
+ /* sync alloc / free / retire                                          */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -537,6 +537,17 @@ static void send_resize(WsdWin *w) {
     g_dirty = YES;
     break;
   }
+  case WSD_WINDOW_FULLSCREEN: {
+    /* Wine Linux from Voile v26.3.0-26 on: a game's fullscreen window. macOS's wsd makes it borderless at the
+     * screen's frame and sends its size (sendResize). Here the window covers the whole desktop, which is the screen. */
+    NEED(wsd_window_flag);
+    WsdWin *w = [self win:m->window_id req:type];
+    if (!w) break;
+    if (m->value) { w.x = 0; w.y = 0; w.w = g_w; w.h = g_h; }
+    send_resize(w);
+    g_dirty = YES;
+    break;
+  }
   case WSD_WINDOW_FOCUS: {
     NEED(wsd_window);
     WsdWin *w = [self win:m->window_id req:type];

@@ -1,0 +1,54 @@
+From 274d5dfc2ed8c260580781ecb0500ba35a0cb998 Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:14:10 +0100
+Subject: [PATCH 4/5] util: take the exe name from DXMT_APP_NAME when the path
+ is unknown (#3)
+
+Native builds don't know the exe, so built-in profiles and the [exe] sections of dxmt.conf never applied, and every game shared one shader cache. In a native build, getExePath() now returns DXMT_APP_NAME as a Windows path (\\game.exe), so the profiles, the config sections and the shader cache directory all use it. Builds that know the path ignore it.
+
+(cherry picked from commit e89b74b1c18dfe1cbedc603fa1f96b88a9f606b9)
+---
+ docs/CUSTOMIZATION.md | 1 +
+ src/util/util_env.cpp | 7 +++++--
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/docs/CUSTOMIZATION.md b/docs/CUSTOMIZATION.md
+index 962fdfc..604e866 100644
+--- a/docs/CUSTOMIZATION.md
++++ b/docs/CUSTOMIZATION.md
+@@ -4,6 +4,7 @@
+ 
+ - `DXMT_CONFIG_FILE=/xxx/dxmt.conf` Sets path to the configuration file. Check `dxmt.conf` in the project directory for reference.
+ - `DXMT_CONFIG="d3d11.preferredMaxFrameRate=30;"` Can be used to set config variables through the environment instead of a configuration file using the same syntax. `;` is used as a seperator.
++- `DXMT_APP_NAME=game.exe` Sets the executable name when DXMT can't find it, as in native builds. It selects the built-in profile, the `[game.exe]` section of the configuration file and the shader cache directory.
+ 
+ ### MetalFX Spatial Upscaling for Swapchain
+ 
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index 91a146b..17cd369 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -58,7 +58,7 @@ size_t matchFileExtension(const std::string &name, const char *ext) {
+ 
+ std::string getExeName() {
+   std::string fullPath = getExePath();
+-  auto n = fullPath.find_last_of(env::PlatformDirSlash);
++  auto n = fullPath.find_last_of("\\/");
+ 
+   return (n != std::string::npos) ? fullPath.substr(n + 1) : fullPath;
+ }
+@@ -91,7 +91,10 @@ std::string getExePath() {
+ 
+   return std::string(exePath.begin(), exePath.begin() + count);
+ #else
+-  return std::string(""); //TODO
++  // A native host process runs no exe: take the game's name from
++  // DXMT_APP_NAME, as a Windows path so that the app profiles match it
++  std::string name = getEnvVar("DXMT_APP_NAME");
++  return name.empty() ? name : "\\" + name;
+ #endif
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

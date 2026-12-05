@@ -1,0 +1,40 @@
+From 0435951b457e9fe4ed02905121ae404a60f9a843 Mon Sep 17 00:00:00 2001
+From: k33bs <30292003+k33bs@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 17:13:46 +0100
+Subject: [PATCH 06/12] fexdarwin: Let the fault signals through while the
+ handler copies a load from an opened guarded page. (#15)
+
+When no file view or alias serves a decoded load from a guarded page, ResolveGuardedFault opens the page, copies the load inside the signal handler and closes the page again. Another thread can close the page between the open and the copy. The handler runs with the signal it handles blocked (no SA_NODEFER), and macOS replays a fault that arrives blocked until someone reopens the page, so the thread would spin at 100 % for good. Both fault signals are now unblocked around the copy, as step 3 of HandleFault unblocks SIGBUS around an emulated unaligned access. The nested fault is host code touching a guarded page, which step 6 of HandleFault opens once more before the copy is retried; the comment records that this copy depends on step 6. The race comes from reading the code: a thread stuck in this copy has not been caught yet.
+
+(cherry picked from commit 91eb48784f29c24c035477ff0c03b064ef356575)
+---
+ fexdarwin/src/DarwinSignalDelegator.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/fexdarwin/src/DarwinSignalDelegator.cpp b/fexdarwin/src/DarwinSignalDelegator.cpp
+index b8b6639..1f5e8a9 100644
+--- a/fexdarwin/src/DarwinSignalDelegator.cpp
++++ b/fexdarwin/src/DarwinSignalDelegator.cpp
+@@ -657,7 +657,19 @@ bool DarwinSignalDelegator::ResolveGuardedFault(GuestThread* T, ucontext_t* Uc,
+   }
+   // The page is open now: run the load here and close it again, or step its guest instruction.
+   if (Decoded) {
++    // Another thread can close the page again between the open above and this copy. The handler runs with its own
++    // signal blocked (no SA_NODEFER, see Install()), and macOS replays a fault that arrives blocked until someone
++    // reopens the page: the thread spins at 100 % without ever getting here again. Let the fault signals through for
++    // the copy, as step 3 of HandleFault does for its emulated access. The nested fault is host code touching a
++    // guarded page, so step 6 of HandleFault opens the page once more and the copy completes. The copy depends on
++    // step 6: if step 6 ever misses this nested fault, the race turns into an unhandled fault here.
++    sigset_t Faults, Blocked;
++    sigemptyset(&Faults);
++    sigaddset(&Faults, SIGBUS);
++    sigaddset(&Faults, SIGSEGV);
++    pthread_sigmask(SIG_UNBLOCK, &Faults, &Blocked);
+     memcpy(Bytes, reinterpret_cast<const void*>(D.Addr), D.L.Bytes());
++    pthread_sigmask(SIG_SETMASK, &Blocked, nullptr);
+     fexdarwin_lkd_guard_close(Page);
+     ApplyGuardedLoad(Uc, D, Bytes);
+     return true;
+-- 
+2.54.0 (Apple Git-157)
+

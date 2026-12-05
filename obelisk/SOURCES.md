@@ -1,5 +1,28 @@
-# Sources of the Wine Linux binaries (0.2.180-eac)
+# Sources of the Wine Linux binaries
 
+## 0.2.183-eac (5 Dec 2026): the current engine
+
+| Part | Public base | Patches in this repository |
+|---|---|---|
+| FEX (`FEX_SRC`, `FEX_BUILD`) | Zagrios/FEX `2a1728358a7025f7e0b016c01de039bd9614952e` (the `fex` of voile-lkd `6748f96`) | `patches/2026-12-05/fex-ios-2a17283.patch` |
+| voile-lkd: LKD, fexdarwin, wsd/input headers | Zagrios/voile-lkd `6748f96c995b0f4b54266ddbd9ff7040fa0651df` | `patches/2026-12-05/lkd-ios-6748f96.patch` (RAM budget, path cache, donated memory, iOS adaptations, anonymous regions without `shm_open`), `patches/2026-12-05/fexdarwin-ios-6748f96.patch` |
+| Neptune render server (`OBELISK_RENDER_DIR`) | Zagrios/neptune `265be8af17861c31f0f121f660d429a47fd3adce` (the Neptune of Voile v26.3.0-26) | `patches/neptune-embedded.patch`; libepoxy 1.5.10 unmodified |
+| DXMTNative.framework | Zagrios/dxmt `a69fd3e089b53b664111543e73e9b3ad3d99c045` | `patches/dxmt-ios-native.patch`, then `patches/2026-12-04/dxmt/*.patch` |
+| Engine glue, iOS display server (`WsdServer.m`, with `WSD_WINDOW_FULLSCREEN`), input | `obelisk-ios/ios/ObeliskHello/App` | none |
+
+`patches/2026-12-05/apply-2a17283.sh VOILE` applies the FEX, fexdarwin and LKD patches to a voile-lkd checkout at `6748f96`
+(with its `fex` submodule at `2a17283`); `patches/2026-12-05/README-fex-amont.md` gives the iOS build commands
+(fexdarwin's iOS library also compiles `DarwinCpuClock.c` and `Ia32Syscall.cpp`, see
+`obelisk-ios/ios/ObeliskHello/engine/CMakeLists.txt`).
+
+The game runtime is not redistributed: Madeira downloads Zagrios's Voile v26.3.0-26 release
+(`voile-v26.3.0-26.tar.xz`, SHA-256 `16f7b25a8e3c177c6b2ddded3babf7667273d9f7a7f03778bbfca5026a1a47d2`) and uses its
+`linux/root`, `linux/windows`, `linux/wine` (Wine with its 32-bit DLLs, for WoW64) and `linux/guest`.
+`obelisk-guestfiles` (diagnostics only) are described below.
+
+The sections below describe the earlier builds (0.2.180-eac, and the 4 Dec update).
+
+## 0.2.180-eac and the 4 Dec update
 The Wine Linux engine ships two prebuilt frameworks and a small set of Linux guest files. This
 directory holds everything needed to rebuild them: the public upstream commit of each component and
 the patches applied on top of it. On 29 Nov 2026 we checked that each patch, applied to its base,

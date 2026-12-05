@@ -1,5 +1,5 @@
 # ObeliskHello : fexdarwin compilé en bibliothèque statique pour iphoneos.
-# Mêmes sources et mêmes définitions que fexdarwin-run (voile-lkd 9a210e6 + patches du dépôt),
+# Sources de fexdarwin-run dans le checkout voile-lkd préparé par les patches du dépôt,
 # main() renommé en fexdarwin_main() pour être appelé depuis l'app.
 cmake_minimum_required(VERSION 3.20)
 project(fexdarwin_ios LANGUAGES C CXX)
@@ -12,10 +12,9 @@ set(COMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../compat")
 set(D ${VOILE_DIR}/fexdarwin/src)
 add_library(fexdarwin_ios STATIC
   ${D}/main.cpp ${D}/CodeValidation.cpp ${D}/CrashReport.cpp ${D}/GuestMemory.cpp ${D}/ElfLoader.cpp
-  ${D}/LinuxAbi.cpp ${D}/DarwinHostFeatures.cpp ${D}/DarwinSignalDelegator.cpp ${D}/DarwinSyscallHandler.cpp
+  ${D}/LinuxAbi.cpp ${D}/DarwinCpuClock.c ${D}/DarwinHostFeatures.cpp ${D}/DarwinSignalDelegator.cpp ${D}/DarwinSyscallHandler.cpp
   ${D}/GuestSignals.cpp ${D}/GuestThread.cpp ${D}/GuardAlias.cpp ${D}/GuardedLoadPatch.cpp ${D}/HitchLog.cpp
-  ${D}/LkdGlue.cpp ${D}/LkdLoader.cpp ${D}/LkdShim.c
-  ${D}/DarwinCpuClock.c ${D}/Ia32Syscall.cpp)  # 2026-12-04 update (obelisk/patches/2026-12-04/voile-lkd)
+  ${D}/Ia32Syscall.cpp ${D}/LkdGlue.cpp ${D}/LkdLoader.cpp ${D}/LkdShim.c)
 target_include_directories(fexdarwin_ios BEFORE PRIVATE ${COMPAT_DIR})
 target_include_directories(fexdarwin_ios PRIVATE
   ${VOILE_DIR}/fexdarwin/include

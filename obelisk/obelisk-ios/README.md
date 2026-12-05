@@ -1,7 +1,7 @@
 # Obelisk iOS: full source
 
 Every source file, build script and patch of the Obelisk iOS work (from the private obelisk-ios
-repository, commit f94b883, 29 Nov 2026): the ObeliskHello app and its engine, the FexHello and probe
+repository, commit 15ada63, 5 Dec 2026): the ObeliskHello app and its engine, the FexHello and probe
 apps, the LKD swap/slots work (`slots/`), the patch series (`patches/`, `voile-patches/`), the Mac
 bench and device tools (`tools/`). Design notes, measurements and device logs are not included.
 
