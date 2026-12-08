@@ -31,8 +31,9 @@ for name in "${SHADERS[@]}"; do
   [[ -f "$SRC/$name.metal" ]] || { echo "ERROR: missing shader source $SRC/$name.metal (is the dxmt submodule checked out?)" >&2; exit 1; }
   echo "shader $name: compiling"
   mkdir -p "$OUT"
-  xcrun -sdk macosx metal -o "$OUT/$name.air" -c "$SRC/$name.metal" \
-    -std=metal3.1 --target=air64-apple-macos14.0 \
-    -ffile-prefix-map="$ROOT=." -ffile-prefix-map="$HOME=/builder"
+  # From stdin: the Metal front end records the source's real path in the AIR
+  # module whatever -ffile-prefix-map says, and the AIR is embedded in the app.
+  xcrun -sdk macosx metal -o "$OUT/$name.air" -x metal -c - < "$SRC/$name.metal" \
+    -std=metal3.1 --target=air64-apple-macos14.0
   xxd -n "$name" -i "$OUT/$name.air" "$OUT/$name.h"
 done

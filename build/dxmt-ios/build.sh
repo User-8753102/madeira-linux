@@ -209,8 +209,10 @@ for name in air_msad air_samplepos air_tessellation; do
     src="$DXMT_SRC/airconv/shaders/$name.metal"
     dst="$BUILD_DIR/shader-headers/$name.h"
     if [ ! -f "$dst" ] || [ "$src" -nt "$dst" ] || [ "$0" -nt "$dst" ]; then
+        # From stdin: the Metal front end records the source's real path in the
+        # AIR module whatever -ffile-prefix-map says, and the AIR is embedded.
         xcrun -sdk macosx metal -std="$DXMT_METAL_STD" --target=air64-apple-macos14.0 $PATH_MAP_FLAGS \
-            -o "$BUILD_DIR/shader-headers/$name.air" -c "$src"
+            -o "$BUILD_DIR/shader-headers/$name.air" -x metal -c - < "$src"
         xxd -n "$name" -i "$BUILD_DIR/shader-headers/$name.air" "$dst"
     fi
 done

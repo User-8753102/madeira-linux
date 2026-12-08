@@ -6,6 +6,8 @@ Tested on iPhone 18 Pro Max (iOS 27.2) with Rocket League and Easy Anti-Cheat, u
 Linux prefix: menu in about 62 to 70 s, 120 FPS stable in the menu (peaks around 300 without the performance overlay),
 60 FPS in Free Play. Not tested on other iPhones with this build.
 
+The IPA was rebuilt on 8 Dec 2026 without the builder's personal build paths (home folder, volume name); same code.
+
 ### Wine Linux
 - **Voile v26.3.0-26.** The runtime pin moves to Zagrios's v26.3.0-26. Madeira now keeps the release's own Linux Wine
   (`linux/wine`) and uses it as `/opt/wine`: it has the 32-bit Windows DLLs, so 32-bit programs start (WoW64), and its

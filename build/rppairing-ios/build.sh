@@ -26,6 +26,9 @@ cd "$BUILD_DIR"
 # ~/.cargo/registry/src/...). Rust's own sources are already /rustc/<hash>.
 # CARGO_ENCODED_RUSTFLAGS (0x1f-separated) keeps paths with spaces whole.
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$REPO_ROOT=."$'\x1f'"--remap-path-prefix=$HOME=/builder"
+# C and assembly built by crates (ring) through the cc crate: same mapping.
+# cc splits this on spaces; those crates sit under $HOME/.cargo, so $HOME is enough.
+export CFLAGS_aarch64_apple_ios="-ffile-prefix-map=$HOME=/builder"
 rustup target add "$TARGET"
 # Use the same Rust toolchain rustup installed the iOS standard library for.
 # Homebrew's cargo/rustc may otherwise take precedence in PATH.
