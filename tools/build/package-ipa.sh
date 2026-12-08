@@ -39,7 +39,8 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' \
-  build
+  build 2>&1 | tee "$DIST/xcodebuild.log"
+# The full log is kept for tools/nyxian/make-kit.py (it reads the compile and link commands).
 
 [[ -d "$APP" ]] || { echo "ERROR: xcodebuild succeeded but Madeira.app is missing" >&2; exit 1; }
 
