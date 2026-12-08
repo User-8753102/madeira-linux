@@ -32,7 +32,8 @@ HOSTFLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=17.0"
 
 export CC="$CLANG $HOSTFLAGS"
 export CXX="$(xcrun -f clang++) $HOSTFLAGS"
-export CFLAGS="-O2"
+# No builder paths in the shipped libraries (assert __FILE__).
+export CFLAGS="-O2 -ffile-prefix-map=$REPO_ROOT=. -ffile-prefix-map=$HOME=/builder"
 export AR=$(xcrun -sdk iphoneos -f ar)
 export RANLIB=$(xcrun -sdk iphoneos -f ranlib)
 export STRIP=$(xcrun -sdk iphoneos -f strip)
@@ -122,6 +123,7 @@ if [ "$(cat "$OBJ_DIR/gnutls.done" 2>/dev/null || true)" != "$GNUTLS_STAMP" ]; t
         --disable-doc --disable-tests --disable-tools --disable-cxx \
         --disable-libdane --disable-nls --disable-guile \
         --with-nettle-mini=no \
+        --with-system-priority-file=/etc/gnutls/config \
         NETTLE_CFLAGS="-I$PREFIX/include" NETTLE_LIBS="-L$PREFIX/lib -lnettle" \
         HOGWEED_CFLAGS="-I$PREFIX/include" HOGWEED_LIBS="-L$PREFIX/lib -lhogweed -lgmp" \
         GMP_CFLAGS="-I$PREFIX/include" GMP_LIBS="-L$PREFIX/lib -lgmp" \

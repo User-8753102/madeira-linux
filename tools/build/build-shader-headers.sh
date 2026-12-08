@@ -32,6 +32,7 @@ for name in "${SHADERS[@]}"; do
   echo "shader $name: compiling"
   mkdir -p "$OUT"
   xcrun -sdk macosx metal -o "$OUT/$name.air" -c "$SRC/$name.metal" \
-    -std=metal3.1 --target=air64-apple-macos14.0
+    -std=metal3.1 --target=air64-apple-macos14.0 \
+    -ffile-prefix-map="$ROOT=." -ffile-prefix-map="$HOME=/builder"
   xxd -n "$name" -i "$OUT/$name.air" "$OUT/$name.h"
 done

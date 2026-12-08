@@ -22,6 +22,10 @@ if [[ "${GITHUB_ACTIONS:-}" == true && -s "$REPO_ROOT/app/Madeira/libmadeira_rpp
 fi
 
 cd "$BUILD_DIR"
+# Release builds must not carry the builder's home folder (panic locations name
+# ~/.cargo/registry/src/...). Rust's own sources are already /rustc/<hash>.
+# CARGO_ENCODED_RUSTFLAGS (0x1f-separated) keeps paths with spaces whole.
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$REPO_ROOT=."$'\x1f'"--remap-path-prefix=$HOME=/builder"
 rustup target add "$TARGET"
 # Use the same Rust toolchain rustup installed the iOS standard library for.
 # Homebrew's cargo/rustc may otherwise take precedence in PATH.

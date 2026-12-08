@@ -47,12 +47,17 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' \
+  OTHER_SWIFT_FLAGS="\$(inherited) -file-prefix-map \"$ROOT=.\" -file-prefix-map \"$HOME=/builder\"" \
+  OTHER_CFLAGS="\$(inherited) \"-ffile-prefix-map=$ROOT=.\" \"-ffile-prefix-map=$HOME=/builder\"" \
+  MTL_ENABLE_DEBUG_INFO=NO \
   build 2>&1 | tee "$DIST/xcodebuild.log"
 # The full log is kept for tools/nyxian/make-kit.py (it reads the compile and link commands).
 
 [[ -d "$APP" ]] || { echo "ERROR: xcodebuild succeeded but Madeira.app is missing" >&2; exit 1; }
 
 python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
+# No builder paths (home folder, volume names) in a published IPA.
+"$ROOT/obelisk/tools/scrub-build-paths.sh" "$APP"
 
 # Preserve Madeira's requested JIT/debug entitlements in the IPA. SideStore will
 # replace this ad-hoc signature with the user's development signature while
